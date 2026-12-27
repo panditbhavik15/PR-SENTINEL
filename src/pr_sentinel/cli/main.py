@@ -1,0 +1,369 @@
+"""CLI entrypoint for PR Sentinel (`pr-sentinel`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from pr_sentinel.config import SentinelConfig, load_config
+from pr_sentinel.core.engine import ReviewEngine
+from pr_sentinel.core.models import ReviewResult
+from pr_sentinel.errors import SentinelError
+from pr_sentinel.exporters.json_export import export_json
+from pr_sentinel.exporters.markdown import export_markdown
+from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
+from pr_sentinel.logging_utils import configure_logging
+from pr_sentinel.providers.git.base import GitProviderAdapter, ReviewTarget
+from pr_sentinel.providers.git.bitbucket import BitbucketAdapter
+from pr_sentinel.providers.git.github import GitHubAdapter
+from pr_sentinel.providers.git.gitlab import GitLabAdapter
+from pr_sentinel.providers.git.local import LocalGitAdapter
+from pr_sentinel.providers.llm.base import ModelProvider
+from pr_sentinel.providers.llm.mock import MockModelProvider
+from pr_sentinel.providers.llm.ollama import OllamaModelProvider
+from pr_sentinel.providers.llm.openai_compat import OpenAICompatibleProvider
+from pr_sentinel.security.scanners import GitleaksAdapter, OpengrepAdapter, OsvScannerAdapter
+from pr_sentinel.storage.sqlite_store import SQLiteCheckpointStore
+
+
+def _select_model(cfg: SentinelConfig, provider_override: str | None, model_override: str | None) -> ModelProvider:
+    name = provider_override or cfg.model_provider
+    model = model_override or cfg.model_name
+    if name == "mock":
+        return MockModelProvider(model_name=model if model_override else "mock-deterministic-v1")
+    if name == "ollama":
+        return OllamaModelProvider(base_url=cfg.ollama_base_url, model_name=model)
+    if name == "openai_compat":
+        return OpenAICompatibleProvider(
+            base_url=cfg.openai_compat_base_url,
+            model_name=model,
+            api_key=cfg.openai_compat_api_key.get_secret_value(),
+        )
+    raise SentinelError(f"unsupported model provider: {name!r}")
+
+
+def _select_git(cfg: SentinelConfig, provider: str) -> GitProviderAdapter:
+    if provider == "local":
+        return LocalGitAdapter()
+    if provider == "github":
+        return GitHubAdapter(
+            api_url=cfg.github_api_url,
+            token=cfg.github_token.get_secret_value(),
+            allowed_hosts=cfg.allowed_hosts,
+        )
+    if provider == "gitlab":
+        return GitLabAdapter(
+            api_url=cfg.gitlab_api_url,
+            token=cfg.gitlab_token.get_secret_value(),
+            allowed_hosts=cfg.allowed_hosts,
+        )
+    if provider == "bitbucket":
+        return BitbucketAdapter(
+            api_url=cfg.bitbucket_api_url,
+            token=cfg.bitbucket_token.get_secret_value(),
+            allowed_hosts=cfg.allowed_hosts,
+        )
+    raise SentinelError(f"unsupported git provider: {provider!r}")
+
+
+def _render_result(result: ReviewResult, fmt: str) -> str:
+    if fmt == "json":
+        return export_json(result)
+    if fmt == "sarif":
+        return export_sarif(result)
+    if fmt == "codeclimate":
+        return export_gitlab_code_climate(result)
+    return export_markdown(result)
+
+
+def _cmd_review(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    model = _select_model(cfg, args.model_provider, args.model)
+    if args.offline:
+        cfg.offline = True
+    if not args.scanners_only and cfg.offline and model.is_external_egress:
+        print(
+            f"ERROR: offline mode blocks external model endpoint for {model.provider_id!r}",
+            file=sys.stderr,
+        )
+        return 1
+
+    git_adapter = _select_git(cfg, args.provider)
+    target = ReviewTarget(
+        repo_ref=args.repo or (Path(args.patch).stem if args.patch else Path(args.repo_path).resolve().name),
+        pr_number=args.pr,
+        base_ref=args.base,
+        head_ref=args.head,
+        local_path=Path(args.repo_path).resolve() if args.provider == "local" and not args.patch else None,
+        patch_file=Path(args.patch).resolve() if args.patch else None,
+    )
+    normalized = git_adapter.fetch_diff(target)
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        engine = ReviewEngine(
+            model_provider=model,
+            limits=cfg.limits,
+            policy=cfg.policy,
+            checkpoint_store=store,
+            offline=cfg.offline,
+            retention_days=cfg.retention_days,
+        )
+        result = engine.review(
+            normalized,
+            workspace=target.local_path,
+            run_id=args.resume or None,
+            resume=bool(args.resume),
+            scanners_only=args.scanners_only,
+        )
+    finally:
+        store.close()
+
+    rendered = _render_result(result, args.format)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        print(f"Wrote {args.format} report to {out_path} (run_id={result.run_id}, status={result.status})")
+    else:
+        print(rendered)
+
+    if args.publish:
+        pub = git_adapter.publish_review(target, result, dry_run=False)
+        if pub.warnings:
+            for w in pub.warnings:
+                print(f"WARNING: {w}", file=sys.stderr)
+
+    if result.partial and not args.allow_partial:
+        return 2
+    if args.fail_on:
+        order = {"info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
+        thresh = order[args.fail_on]
+        if any(order[f.severity] >= thresh for f in result.findings):
+            return 3
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        res = store.get_result(args.run_id)
+    finally:
+        store.close()
+    if res is None:
+        print(f"ERROR: run {args.run_id!r} not found", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"run_id": res.run_id, "status": res.status, "partial": res.partial, "completeness": res.completeness.model_dump(mode="json")}, indent=2))
+    else:
+        c = res.completeness
+        print(f"Run {res.run_id}: status={res.status} partial={res.partial}")
+        print(f"  total={c.total_files} REVIEWED={c.reviewed_files} EXCLUDED={c.excluded_files} FAILED={c.failed_files} PENDING={c.pending_files}")
+        print(f"  accounted={c.accounted_pct}% processed={c.processed_pct}% reviewed_of_reviewable={c.reviewed_pct}%")
+    return 0
+
+
+def _cmd_explain_exclusions(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        res = store.get_result(args.run_id)
+    finally:
+        store.close()
+    if res is None:
+        print(f"ERROR: run {args.run_id!r} not found", file=sys.stderr)
+        return 1
+    items = [e for e in res.file_statuses if e.status.value in ("EXCLUDED", "FAILED", "PENDING")]
+    if args.json:
+        print(json.dumps([e.model_dump(mode="json") for e in items], indent=2))
+    else:
+        if not items:
+            print("All changed files were REVIEWED (0 excluded/failed/pending).")
+        for e in items:
+            print(f"[{e.status.value}] {e.file_path} ({e.reason_code or 'pending'}): {e.reason_detail or ''}")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        res = store.get_result(args.run_id)
+    finally:
+        store.close()
+    if res is None:
+        print(f"ERROR: run {args.run_id!r} not found", file=sys.stderr)
+        return 1
+    text = _render_result(res, args.format)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+        print(f"Exported {args.format} to {out_path}")
+    else:
+        print(text)
+    return 0
+
+
+def _cmd_db_purge(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    if not args.yes:
+        print("Refusing to purge without --yes confirmation.", file=sys.stderr)
+        return 1
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        if args.run_id:
+            deleted = 1 if store.delete_run(args.run_id) else 0
+        else:
+            deleted = store.purge_older_than(args.older_than)
+    finally:
+        store.close()
+    print(f"Purged {deleted} run(s).")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    from pr_sentinel.intelligence.parser import _TS_AVAILABLE
+
+    model = _select_model(cfg, args.model_provider, args.model)
+    scanners = [GitleaksAdapter().detect(), OsvScannerAdapter().detect(), OpengrepAdapter().detect()]
+    report: dict[str, Any] = {
+        "python": sys.version.split()[0],
+        "tree_sitter_available": _TS_AVAILABLE,
+        "db_path": str(cfg.db_path),
+        "model": model.healthcheck().__dict__,
+        "scanners": [s.__dict__ for s in scanners],
+        "git_providers": {
+            "local": "LIVE-INTEGRATION-TESTED",
+            "github": "MOCK-TESTED",
+            "gitlab": "MOCK-TESTED",
+            "bitbucket": "MOCK-TESTED",
+        },
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Python: {report['python']} | Tree-sitter: {report['tree_sitter_available']}")
+        mh = report["model"]
+        print(f"Model ({mh['provider_id']} / {mh['model_name']}): available={mh['available']} — {mh['detail']}")
+        for sc in report["scanners"]:
+            print(f"Scanner {sc['tool_name']}: installed={sc['installed']} version={sc['version']} ({sc['license_note']})")
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    from benchmarks.runner import run_benchmark_suite
+
+    tiers = [int(t.strip()) for t in args.tiers.split(",") if t.strip()]
+    out_dir = Path(args.out)
+    run_benchmark_suite(
+        tiers=tiers,
+        out_dir=out_dir,
+        model_provider_name=args.model_provider or "mock",
+        model_name=args.model,
+        cfg=cfg,
+    )
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    import uvicorn
+
+    from pr_sentinel.server.app import create_app
+
+    app = create_app(cfg)
+    uvicorn.run(app, host=args.host or cfg.server_host, port=args.port or cfg.server_port)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="pr-sentinel", description="PR Sentinel AI Code Review CLI")
+    parser.add_argument("--config", type=Path, default=None, help="Optional YAML configuration file")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_rev = sub.add_parser("review", help="Run the 18-step PR Sentinel review pipeline")
+    p_rev.add_argument("--provider", choices=("local", "github", "gitlab", "bitbucket"), default="local")
+    p_rev.add_argument("--repo", default="", help="Repo reference (owner/repo for remote providers)")
+    p_rev.add_argument("--repo-path", default=".", help="Local git repo directory")
+    p_rev.add_argument("--patch", default="", help="Standalone unified .patch file path")
+    p_rev.add_argument("--pr", type=int, default=None, help="PR / MR number")
+    p_rev.add_argument("--base", default="main", help="Base git ref")
+    p_rev.add_argument("--head", default="HEAD", help="Head git ref")
+    p_rev.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default=None)
+    p_rev.add_argument("--model", default=None)
+    p_rev.add_argument("--format", choices=("markdown", "json", "sarif", "codeclimate"), default="markdown")
+    p_rev.add_argument("--out", default="", help="Output file path")
+    p_rev.add_argument("--scanners-only", action="store_true")
+    p_rev.add_argument("--offline", action="store_true")
+    p_rev.add_argument("--resume", default="", help="Resume an existing run_id")
+    p_rev.add_argument("--allow-partial", action="store_true")
+    p_rev.add_argument("--dry-run", action="store_true", default=True)
+    p_rev.add_argument("--publish", action="store_true", help="Explicitly post summary comment to remote provider")
+    p_rev.add_argument("--fail-on", choices=("info", "low", "medium", "high", "critical"), default=None)
+
+    p_st = sub.add_parser("status", help="Show completeness status for a stored run")
+    p_st.add_argument("run_id")
+    p_st.add_argument("--json", action="store_true")
+
+    p_ex = sub.add_parser("explain-exclusions", help="List excluded/failed/pending files and reasons")
+    p_ex.add_argument("run_id")
+    p_ex.add_argument("--json", action="store_true")
+
+    p_exp = sub.add_parser("export", help="Re-export a stored run")
+    p_exp.add_argument("run_id")
+    p_exp.add_argument("--format", choices=("markdown", "json", "sarif", "codeclimate"), default="json")
+    p_exp.add_argument("--out", default="")
+
+    p_db = sub.add_parser("db", help="Database maintenance commands")
+    db_sub = p_db.add_subparsers(dest="db_command", required=True)
+    p_purge = db_sub.add_parser("purge", help="Delete stored runs for retention/privacy")
+    p_purge.add_argument("--older-than", type=int, default=30)
+    p_purge.add_argument("--run-id", default="")
+    p_purge.add_argument("--yes", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Check runtime, AST grammars, model provider, and scanners")
+    p_doc.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default=None)
+    p_doc.add_argument("--model", default=None)
+    p_doc.add_argument("--json", action="store_true")
+
+    p_bench = sub.add_parser("bench", help="Run tiered reproducible benchmarks")
+    p_bench.add_argument("--tiers", default="500,2500,8000,20000")
+    p_bench.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default="mock")
+    p_bench.add_argument("--model", default=None)
+    p_bench.add_argument("--out", default="benchmarks/runs")
+
+    p_srv = sub.add_parser("serve", help="Start local FastAPI server and Web UI")
+    p_srv.add_argument("--host", default=None)
+    p_srv.add_argument("--port", type=int, default=None)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+        configure_logging(cfg.log_level)
+        if args.command == "review":
+            return _cmd_review(args, cfg)
+        if args.command == "status":
+            return _cmd_status(args, cfg)
+        if args.command == "explain-exclusions":
+            return _cmd_explain_exclusions(args, cfg)
+        if args.command == "export":
+            return _cmd_export(args, cfg)
+        if args.command == "db" and args.db_command == "purge":
+            return _cmd_db_purge(args, cfg)
+        if args.command == "doctor":
+            return _cmd_doctor(args, cfg)
+        if args.command == "bench":
+            return _cmd_bench(args, cfg)
+        if args.command == "serve":
+            return _cmd_serve(args, cfg)
+        parser.error(f"unknown command: {args.command}")
+        return 1
+    except SentinelError as exc:
+        print(f"ERROR [{exc.code}]: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

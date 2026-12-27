@@ -1,0 +1,34 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# PR Sentinel runtime state & temp caches
+.pr-sentinel/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+benchmarks/runs/
+benchmarks/cache/
+
+# Frontend build deps
+web/node_modules/
+web/dist/
+src/pr_sentinel/server/static/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

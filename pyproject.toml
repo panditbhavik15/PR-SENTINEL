@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pr-sentinel"
+version = "0.1.0"
+description = "Open-source, self-hostable, local-first AI code review platform with zero silent file skips, evidence-backed findings, and hybrid security analysis."
+readme = "README.md"
+requires-python = ">=3.11"
+# Note: No license field set yet — awaiting explicit owner approval (DEC-014 / DEC-016).
+dependencies = [
+  "pydantic>=2.7,<3.0",
+  "httpx>=0.27,<1.0",
+  "jsonschema>=4.20,<5.0",
+  "PyYAML>=6.0,<7.0",
+]
+
+[project.optional-dependencies]
+ast = [
+  "tree-sitter>=0.23,<1.0",
+  "tree-sitter-python>=0.23,<1.0",
+  "tree-sitter-javascript>=0.23,<1.0",
+  "tree-sitter-typescript>=0.23,<1.0",
+]
+server = [
+  "fastapi>=0.115,<1.0",
+  "uvicorn>=0.30,<1.0",
+]
+dev = [
+  "pytest>=8.0,<10.0",
+  "ruff>=0.9,<1.0",
+  "mypy>=1.14,<3.0",
+  "coverage>=7.6,<8.0",
+  "types-PyYAML",
+  "types-jsonschema",
+]
+
+[project.scripts]
+pr-sentinel = "pr_sentinel.cli.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pr_sentinel = ["server/static/**/*", "server/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "live: tests requiring live external services or credentials (skipped by default)",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = [
+  "E501",  # long prompts, regexes, and docstrings kept readable
+  "S101",  # assert used in tests / invariants
+  "S603",  # subprocess calls intentionally use argv lists with shell=False
+  "S607",  # git / scanner binaries resolved from PATH when configured
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108", "S311", "E501"]
+"benchmarks/**" = ["S105", "S106", "S311", "E501"]
+"src/pr_sentinel/core/redaction.py" = ["S105"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+ignore_missing_imports = true
+mypy_path = ["src"]
+packages = ["pr_sentinel"]
+
+[tool.coverage.run]
+source = ["src/pr_sentinel"]
+branch = false
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 70

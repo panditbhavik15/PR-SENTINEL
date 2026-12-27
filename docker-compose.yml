@@ -1,0 +1,33 @@
+# Optional self-hosted Docker Compose stack (CLI/server + local Ollama profile).
+# NOTE: Not executed locally because Docker is not installed on dev host (RS-023).
+services:
+  pr-sentinel:
+    build: .
+    container_name: pr-sentinel
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PR_SENTINEL_MODEL_PROVIDER: ${PR_SENTINEL_MODEL_PROVIDER:-ollama}
+      PR_SENTINEL_MODEL_NAME: ${PR_SENTINEL_MODEL_NAME:-qwen2.5-coder:7b}
+      PR_SENTINEL_OLLAMA_BASE_URL: ${PR_SENTINEL_OLLAMA_BASE_URL:-http://ollama:11434}
+      PR_SENTINEL_OFFLINE: ${PR_SENTINEL_OFFLINE:-true}
+      PR_SENTINEL_SERVER_API_TOKEN: ${PR_SENTINEL_SERVER_API_TOKEN:-}
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - pr-sentinel-data:/data
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    volumes:
+      - ollama-models:/root/.ollama
+
+volumes:
+  pr-sentinel-data:
+  ollama-models:

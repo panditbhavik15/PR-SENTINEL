@@ -2,40 +2,95 @@
 
 > **Open-source, self-hostable, local-first AI code review platform** — built with **SCALE + HERO v1.0**.
 >
-> **Current status:** **`Stage S — SETUP COMPLETE (CONDITIONAL PASS)`**. No application code, API server, dashboard, Git integration, or AI review engine has been implemented yet. All benchmarks are **`NOT RUN`**.
+> **Current status:** **`Stage C — CREATION COMPLETE (CONDITIONAL PASS)`**. Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers, hybrid security layer, Git adapters, CLI, FastAPI server, and 10-screen React UI are implemented and tested locally (`24/24` tests, `81%` coverage). **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, and Docker image builds are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md`.
 
 ## Core Differentiators
-1. **Intelligent large PR review (zero silent skips):** Explicit per-file status ledger (`REVIEWED`, `EXCLUDED` with reason, `FAILED` with reason, `PENDING`), safe git-clone fallback past GitHub/GitLab/Bitbucket API caps, Tree-sitter AST parsing, dependency-aware grouping, context-aware batching, cross-file analysis, and resumable SQLite/PostgreSQL checkpoints.
-2. **Evidence-backed bug detection:** Actionable findings verified deterministically against real file paths, line ranges, and code snippets — with cross-batch deduplication, severity ranking, and honest *uncalibrated* categorical confidence labels.
-3. **Hybrid security review with provenance:** License-clean deterministic OSS scanners (`Gitleaks`, `OSV-Scanner`, `Opengrep`/user-supplied rules; optional `Trivy` P1) paired with AI contextual triage — strictly separating `CONFIRMED_SCANNER`, `AI_HYPOTHESIS`, and `NEEDS_VERIFICATION`, exporting **OASIS SARIF 2.1.0**.
+1. **Intelligent large PR review (zero silent skips):** Explicit per-file status ledger (`REVIEWED`, `EXCLUDED` with reason, `FAILED` with reason, `PENDING`), Tree-sitter AST parsing (`Python`, `JS`, `TS`, `TSX` + fallback), import/test-pair/shared-symbol graph, context-aware batching, cross-file analysis, explicit limits, and SQLite WAL resumable checkpoints.
+2. **Evidence-backed bug detection:** Actionable findings validated deterministically against real file paths, line ranges, and code snippets — with cross-batch deduplication, severity ranking, and honest *uncalibrated* categorical confidence labels.
+3. **Hybrid security review with provenance:** License-clean deterministic scanner adapters (`Gitleaks`, `OSV-Scanner`, `Opengrep` with **user-supplied rules only** — no `semgrep-rules` bundled — plus a minimal `builtin-static` diff scanner) paired with AI contextual triage under strict provenance labels:
+   - `CONFIRMED_SCANNER_FINDING`
+   - `AI_SUGGESTED_FINDING`
+   - `REQUIRES_MANUAL_VERIFICATION`
+   Exports JSON, Markdown, GitLab Code Climate, and **OASIS SARIF 2.1.0**.
 
-## Planned Git Platform Support
-- **P0 (MVP):** Local Git diffs + **GitHub** (Cloud / GHES / Actions).
-- **P1 (Post-validation):** **GitLab** (Cloud / Self-Managed) + **Bitbucket** (Cloud / Data Center).
+## Git Platform Adapter Status (Honest Verification Matrix)
 
-## Repository Map (Stage S Deliverables)
+| Provider | Adapter Path | Status |
+|---|---|---|
+| **Local Git / Unified Diff** | `src/pr_sentinel/providers/git/local.py` | **`LIVE-INTEGRATION-TESTED`** |
+| **GitHub** | `src/pr_sentinel/providers/git/github.py` | **`IMPLEMENTED` & `MOCK-TESTED`** (live test `NOT RUN`) |
+| **GitLab** | `src/pr_sentinel/providers/git/gitlab.py` | **`IMPLEMENTED` & `MOCK-TESTED`** (live test `NOT RUN`) |
+| **Bitbucket** | `src/pr_sentinel/providers/git/bitbucket.py` | **`IMPLEMENTED` & `MOCK-TESTED`** (live test `NOT RUN`) |
 
-### Shared Records & Stage Gate
-- `PROJECT_STATE.md` — current stage, facts, blockers, next action
-- `TASK_BOARD.md` — `PR-001`–`PR-022` ownership, dependencies, acceptance criteria, evidence
-- `DECISIONS.md` — `DEC-001`–`DEC-015` (framework decisions preserved verbatim)
-- `RESEARCH_LOG.md` — dated sources (`RS-001`–`RS-023`) and reliability caveats
-- `SETUP-STAGE-GATE.md` — Stage S gate review (`CONDITIONAL PASS`)
-- `manifest.json` — framework + pack metadata
+## Quickstart (Local, ₹0 Infrastructure)
 
-### Workstreams 1–8
-- **Research:** `COMPETITOR-ANALYSIS.md`, `MARKET-RESEARCH.md`, `OPPORTUNITY-ANALYSIS.md`, `RESEARCH_LOG.md`
-- **Product:** `PROJECT_BRIEF.md`, `PRD.md`, `REQUIREMENTS.md`, `USER_JOURNEYS.md`, `ASSUMPTIONS.md`, `MVP-ROADMAP.md`
-- **Architecture & Large PR Pipeline:** `ARCHITECTURE.md` (includes preserved HERO team architecture), `SYSTEM-DESIGN.md`, `DATA-MODEL.md`, `API-SPECIFICATION.md`, `TECHNOLOGY-DECISIONS.md`, `DEPLOYMENT-ARCHITECTURE.md`
-- **Security & Quality:** `THREAT-MODEL.md`, `SECURITY-REQUIREMENTS.md`, `QUALITY-STRATEGY.md`, `RISK-REGISTER.md`
-- **Benchmarks:** `BENCHMARK-PLAN.md`, `BENCHMARK-DATASET.md`, `EVALUATION-METRICS.md`, `BASELINE-RESULTS.md` (`NOT RUN`), `PERFORMANCE-REPORT.md` (`NOT RUN` + measured hardware)
-- **Open Source & Zero-Budget:** `LICENSE-RECOMMENDATION.md` (*license not yet applied — awaiting owner approval*), `CONTRIBUTING.md`, `COMMUNITY-STRATEGY.md`, `SELF-HOSTING-PLAN.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/` templates
+### 1. Install Backend & CLI
+Requires Python `3.11+` (tested locally on Python `3.14.3` Windows 11):
 
-### Framework & Skills
-- `MASTER-PROMPT.md`, `SCALE-PLAYBOOK.md`, `RESEARCH-AND-STANDARDS.md`, `framework/SCALE-HERO-ARCHITECTURE.md`
-- `skills/` — 8 preserved SCALE + HERO core skills
-- `templates/` — 6 preserved reusable templates
-- `category-packs/ai-code-review/` — 10 domain-specific PR Sentinel skills + `README.md` + `manifest.json`
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[ast,server,dev]"
+Copy-Item .env.example .env
+```
 
-## Security Notice
-PR Sentinel is a design/setup repository at Stage S. Neither deterministic rules nor AI code review can guarantee complete vulnerability detection. Do not post sensitive data or real secrets to public issues — see `SECURITY.md`.
+### 2. Check Environment & Optional Tools
+```powershell
+.\.venv\Scripts\python.exe -m pr_sentinel.cli.main doctor
+```
+Reports Python version, Tree-sitter availability, local Ollama reachability, and installed scanner binaries (`gitleaks`, `osv-scanner`, `opengrep`).
+
+### 3. Build the 10-Screen Web UI (optional — served directly by FastAPI)
+Requires Node.js + npm (tested on Node `v24.14.1`):
+
+```powershell
+Push-Location web
+npm install --no-audit --no-fund
+npm run build
+Pop-Location
+```
+Build outputs directly into `src/pr_sentinel/server/static/` (gitignored).
+
+### 4. Run Reviews, Benchmarks, or Server
+```powershell
+# Review a local git diff / repo range (defaults to configured provider; use --model-provider mock for offline plumbing test)
+.\.venv\Scripts\python.exe -m pr_sentinel.cli.main review --help
+
+# Run synthetic tiered pipeline benchmark (500 to 50,000 changed lines, mock provider)
+.\.venv\Scripts\python.exe -m pr_sentinel.cli.main bench --tiers 500,2500,8000,20000,50000 --model-provider mock --out benchmarks/runs
+
+# Start FastAPI server + built React SPA locally
+.\.venv\Scripts\python.exe -m pr_sentinel.cli.main serve --host 127.0.0.1 --port 8000
+```
+
+CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`.
+
+### 5. Run Verification Checks
+```powershell
+.\.venv\Scripts\ruff.exe check src tests benchmarks
+.\.venv\Scripts\python.exe -m coverage run -m pytest -q
+.\.venv\Scripts\python.exe -m coverage report
+# Type check (note: on Windows hosts where AppControl blocks mypy 2.5.0's mypyc DLL, run pure-Python mypy wheel or Linux CI)
+.\.venv\Scripts\mypy.exe
+```
+
+## Model Provider Configuration
+Configure via `.env` (see `.env.example`):
+- `mock` — deterministic local test provider (no network, no LLM).
+- `ollama` — local inference (default target `qwen2.5-coder:7b`; on CPU-only `16 GB` RAM hosts, keep models to 3B–7B quantized — `RS-015`/`RS-023`).
+- `openai_compat` — opt-in OpenAI-compatible HTTP endpoint (BYOK or local vLLM/LM Studio; egress guard disabled only when explicitly opted in).
+
+## Repository Map
+
+- **Application:** `src/pr_sentinel/` (`core/`, `intelligence/`, `security/`, `providers/git/`, `providers/llm/`, `storage/`, `exporters/`, `server/`, `cli/`)
+- **Web UI (10 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Security Results, Model Config, Self-Hosting)
+- **Schemas & Ops:** `schemas/`, `scripts/dev.ps1`, `Dockerfile`, `docker-compose.yml` *(Docker files not yet built/tested locally)*
+- **Tests & Benchmarks:** `tests/` (architecture boundaries, unit, contract, security, integration/E2E), `benchmarks/` (`fixtures.py`, `runner.py`)
+- **Shared Records & Gates:** `PROJECT_STATE.md`, `TASK_BOARD.md`, `DECISIONS.md`, `RESEARCH_LOG.md`, `SETUP-STAGE-GATE.md`, `CREATION-STAGE-GATE.md`, `manifest.json`
+- **Docs & Specs:** `PROJECT_BRIEF.md`, `PRD.md`, `REQUIREMENTS.md`, `ARCHITECTURE.md`, `SYSTEM-DESIGN.md`, `DATA-MODEL.md`, `API-SPECIFICATION.md`, `TECHNOLOGY-DECISIONS.md`, `DEPLOYMENT-ARCHITECTURE.md`, `THREAT-MODEL.md`, `SECURITY-REQUIREMENTS.md`, `QUALITY-STRATEGY.md`, `RISK-REGISTER.md`, `BENCHMARK-PLAN.md`, `BENCHMARK-DATASET.md`, `EVALUATION-METRICS.md`, `BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`, `SELF-HOSTING-PLAN.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`
+- **Framework & Skills:** `MASTER-PROMPT.md`, `SCALE-PLAYBOOK.md`, `RESEARCH-AND-STANDARDS.md`, `framework/SCALE-HERO-ARCHITECTURE.md`, `skills/` (8 core), `templates/` (6), `category-packs/ai-code-review/` (10 domain skills)
+
+## Honest Limitations (Read Before Deploying)
+- **Not production-certified:** Local MVP verified via automated tests and deterministic mock fixtures only.
+- **No proven real-LLM accuracy or max PR size yet:** Synthetic mock pipeline ran up to `50,000` lines in `4.2752s`, which measures CPU pipeline overhead **only** — real-LLM quality and latency benchmarks are `NOT RUN` (`BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`).
+- **Optional tools absent on reference dev host:** `ollama`, `gitleaks`, `osv-scanner`, `opengrep`, and `docker` were not installed during verification.
+- **Security detection is never complete:** Neither deterministic rules nor AI review can guarantee zero missed vulnerabilities. Do not post secrets or real credentials to public issues — see `SECURITY.md`.

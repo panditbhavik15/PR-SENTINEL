@@ -148,3 +148,38 @@ Record one decision per section. Do not overwrite previous decisions; supersede 
 - Selected option: Add `category-packs/ai-code-review/` with 10 focused `SKILL.md` files (common `name` + `description` frontmatter per `DEC-001`), keeping the 8 core skills untouched.
 - Rationale: Clean separation of general delivery workflow vs domain expertise.
 - Consequences: Pack manifest registered in `category-packs/README.md` and `manifest.json`.
+
+---
+
+## DEC-016 — Stage C entry under documented license exception
+- Date: 2026-12-27
+- Status: Accepted (explicit exception authorized by PROMPT 02)
+- Decision owner: Project Owner / HERO Orchestrator
+- Context: `SETUP-STAGE-GATE.md` returned `CONDITIONAL PASS` primarily because no `LICENSE` file has been approved yet (`DEC-014`). User issued PROMPT 02 directing immediate Stage C execution.
+- Alternatives: Block all coding until license selected; stamp Apache-2.0 without approval.
+- Selected option: Proceed with Stage C implementation **without** creating a `LICENSE` file; keep `LICENSE` blocked pending explicit owner selection (`Apache-2.0` recommended, `MIT`, or `AGPL-3.0`) before Stage L public release.
+- Rationale: Unblocks engineering while strictly respecting the rule not to apply a license without approval.
+- Consequences: `LICENSE` remains a mandatory Stage L launch condition.
+
+## DEC-017 — Canonical security provenance labels aligned to PROMPT 02
+- Date: 2026-12-27
+- Status: Accepted (supersedes shorthand enum names in Stage S drafts)
+- Decision owner: Security Code Review / Quality & Security
+- Context: Stage S specs used shorthand labels (`CONFIRMED_SCANNER`, `AI_HYPOTHESIS`, `NEEDS_VERIFICATION`). PROMPT 02 specifies explicit self-documenting labels.
+- Alternatives: Keep shorthand labels and alias them everywhere.
+- Selected option: Use exact canonical provenance values across code, JSON Schema, SARIF properties, API, and UI:
+  - `CONFIRMED_SCANNER_FINDING` (was `CONFIRMED_SCANNER`)
+  - `AI_SUGGESTED_FINDING` (was `AI_HYPOTHESIS`)
+  - `REQUIRES_MANUAL_VERIFICATION` (was `NEEDS_VERIFICATION`)
+- Rationale: Eliminates ambiguity for human reviewers reading JSON/UI output.
+- Consequences: All exporters, tests, and schemas use the canonical 3-value enum.
+
+## DEC-018 — Include local FastAPI server, Vite/React SPA, and all three Git adapters in Stage C MVP build
+- Date: 2026-12-27
+- Status: Accepted (updates `DEC-004` / `DEC-013` schedule to satisfy PROMPT 02 Milestones 7 & 8)
+- Decision owner: Project Owner / HERO Orchestrator
+- Context: Stage S recommended deferring GitLab, Bitbucket, FastAPI, and UI to P1; PROMPT 02 explicitly requests Milestones 1–9 including GitHub/GitLab/Bitbucket adapters and the 10-view UI.
+- Alternatives: Omit GitLab/Bitbucket/UI; build heavy multi-service Next.js + Postgres + Redis stack.
+- Selected option: Build CLI-first core + SQLite WAL + FastAPI server + static Vite/React/TypeScript/Tailwind SPA (served directly by FastAPI, zero second Node server!) + all 3 Git provider adapters (`IMPLEMENTED` & `MOCK-TESTED` honestly; `LIVE-INTEGRATION-TESTED` only when live credentials exist). Keep PostgreSQL/Redis optional future deployment profiles documented via Docker Compose.
+- Rationale: Satisfies PROMPT 02 end-to-end while keeping ₹0 local runtime simplicity and strict `core/` provider isolation.
+- Consequences: Adapters without live credentials must report `MOCK-TESTED` (never claim live verified integration).

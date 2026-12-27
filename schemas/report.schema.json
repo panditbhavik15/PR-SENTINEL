@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PR Sentinel Review Result",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "idempotency_key",
+    "status",
+    "partial",
+    "change",
+    "model_provider",
+    "model_name",
+    "completeness",
+    "file_statuses",
+    "findings",
+    "rejected_findings",
+    "scanner_executions",
+    "metrics"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "run_id": { "type": "string" },
+    "idempotency_key": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["PENDING", "RUNNING", "COMPLETED", "PARTIAL", "FAILED", "CANCELLED"]
+    },
+    "partial": { "type": "boolean" },
+    "completeness": {
+      "type": "object",
+      "required": [
+        "total_files",
+        "reviewed_files",
+        "excluded_files",
+        "failed_files",
+        "pending_files",
+        "reviewable_files",
+        "accounted_pct",
+        "processed_pct",
+        "reviewed_pct"
+      ]
+    },
+    "file_statuses": { "type": "array" },
+    "findings": { "type": "array" },
+    "rejected_findings": { "type": "array" },
+    "scanner_executions": { "type": "array" },
+    "metrics": { "type": "object" }
+  }
+}

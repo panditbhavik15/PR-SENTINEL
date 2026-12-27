@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PR Sentinel Canonical Finding",
+  "type": "object",
+  "required": [
+    "finding_id",
+    "category",
+    "title",
+    "description",
+    "file_path",
+    "line_start",
+    "line_end",
+    "evidence_snippet",
+    "why_it_matters",
+    "severity",
+    "confidence_label",
+    "confidence_basis",
+    "provenance",
+    "verification_state",
+    "source_tools"
+  ],
+  "properties": {
+    "finding_id": { "type": "string", "minLength": 1 },
+    "category": { "type": "string" },
+    "title": { "type": "string", "maxLength": 160 },
+    "description": { "type": "string" },
+    "file_path": { "type": "string", "minLength": 1 },
+    "line_start": { "type": "integer", "minimum": 1 },
+    "line_end": { "type": "integer", "minimum": 1 },
+    "scope": { "type": "string", "enum": ["changed_line", "context_line", "cross_file"] },
+    "evidence_snippet": { "type": "string" },
+    "why_it_matters": { "type": "string" },
+    "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+    "confidence_label": { "type": "string", "enum": ["high", "medium", "low"] },
+    "confidence_basis": {
+      "type": "string",
+      "enum": ["deterministic_rule", "llm_heuristic_uncalibrated", "hybrid_corroborated"]
+    },
+    "suggested_remediation": { "type": "string" },
+    "provenance": {
+      "type": "string",
+      "enum": [
+        "CONFIRMED_SCANNER_FINDING",
+        "AI_SUGGESTED_FINDING",
+        "REQUIRES_MANUAL_VERIFICATION"
+      ]
+    },
+    "verification_state": {
+      "type": "string",
+      "enum": ["VERIFIED", "UNVERIFIED_REJECTED", "SCANNER_VERIFIED", "MANUAL_CHECK_NEEDED"]
+    },
+    "source_tools": { "type": "array", "items": { "type": "string" } },
+    "rule_id": { "type": ["string", "null"] },
+    "cwe_id": { "type": ["string", "null"] },
+    "merged_count": { "type": "integer", "minimum": 1 }
+  }
+}
