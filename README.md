@@ -37,8 +37,5 @@
 - `templates/` — 6 preserved reusable templates
 - `category-packs/ai-code-review/` — 10 domain-specific PR Sentinel skills + `README.md` + `manifest.json`
 
-## License Status
-**No license has been applied yet.** See `LICENSE-RECOMMENDATION.md` (recommends **Apache-2.0**; alternatives: MIT, AGPL-3.0).
-
 ## Security Notice
 PR Sentinel is a design/setup repository at Stage S. Neither deterministic rules nor AI code review can guarantee complete vulnerability detection. Do not post sensitive data or real secrets to public issues — see `SECURITY.md`.
