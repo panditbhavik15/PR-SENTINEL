@@ -1,0 +1,194 @@
+# Architecture — PR Sentinel & HERO Team Architecture
+
+> **Owner:** `software-engineering` & `hero-orchestrator` (simulated sequentially by HERO)
+> **Stage:** `S — SETUP` | **Task:** `PR-011`, `PR-013`, `PR-014` | **Last updated:** `2026-12-27`
+>
+> **Framework preservation notice:** The original SCALE + HERO v1.0 Team Architecture is preserved verbatim in **Part 2** below and as an untouched snapshot at `framework/SCALE-HERO-ARCHITECTURE.md`.
+
+---
+
+## Part 1 — PR Sentinel Technical Architecture
+
+### 1. Core Architectural Principles (`Future you` + `/lindy`)
+1. **Strict hexagonal / ports-and-adapters core:** The review engine (`core/`) MUST have **zero imports** of GitHub/GitLab/Bitbucket SDKs, FastAPI, Celery, Redis, or any specific LLM vendor SDK.
+2. **Untrusted-input isolation:** All repository content (source files, diffs, comments, PR metadata, scanner inputs) is untrusted data. Never execute repo code (tests, builds, hooks, linters loading arbitrary repo plugins) inside the main application process.
+3. **Zero silent loss:** Every changed file enters a durable **File-Status Ledger** and ends in `REVIEWED`, `EXCLUDED (reason)`, `FAILED (reason)`, or `PENDING`.
+4. **Deterministic before probabilistic:** Use Tree-sitter CST, import/symbol graphs, regex/rule classifiers, and deterministic security scanners (Gitleaks, OSV-Scanner, Opengrep/Semgrep CE engine) *before* and *alongside* LLM reasoning, and deterministically validate every AI finding's evidence before publishing.
+5. **Local-first, zero-cost core:** Run completely offline via CLI + SQLite + Ollama. Add FastAPI, PostgreSQL, Redis/worker queue, and Next.js dashboard only in P1 self-hosted server mode.
+6. **Replaceable model & Git providers:** Adding GitLab, Bitbucket, vLLM, Anthropic, or a custom local model requires implementing one small protocol adapter + contract tests.
+
+### 2. High-Level System Context
+
+```mermaid
+flowchart TD
+  subgraph Sources["Untrusted Git Platforms & Local Repos"]
+    GH["GitHub (P0)<br/>REST / Webhooks / Git Clone"]
+    GL["GitLab (P1)<br/>REST / Webhooks / Git Clone"]
+    BB["Bitbucket (P1)<br/>REST / Webhooks / Git Clone"]
+    LOC["Local Git Repo (P0)<br/>base..head / patch"]
+  end
+
+  subgraph Adapters["Adapters Layer (Zero Core Coupling)"]
+    GHA["GitHubAdapter"]
+    GLA["GitLabAdapter (P1)"]
+    BBA["BitbucketAdapter (P1)"]
+    LOCA["LocalGitAdapter"]
+  end
+
+  subgraph Core["PR Sentinel Core Review Engine (Provider-Agnostic Python)"]
+    NORM["Diff Normalizer + File Classifier"]
+    LEDGER["File-Status Ledger +<br/>SQLite / Postgres Checkpoint Store"]
+    INTEL["Tree-sitter CST + Symbol/Import Graph"]
+    BATCH["Logical Grouper +<br/>Token-Budgeted Batcher"]
+    SEC["Deterministic Security Runner<br/>(Sandboxed Subprocess / Container)"]
+    REV["Individual + Cross-File Reviewer"]
+    POST["Deduplicator + Evidence Validator +<br/>Severity Ranker + Redactor"]
+    EXP["Unified Exporters<br/>(Markdown, JSON, SARIF 2.1.0)"]
+  end
+
+  subgraph Models["Replaceable Model Providers"]
+    OL["Ollama (P0 Local Default)"]
+    OAI["OpenAI-Compatible HTTP (P0 Opt-in)"]
+    MOCK["Deterministic Mock (P0 Tests)"]
+  end
+
+  subgraph Surfaces["User & CI Surfaces"]
+    CLI["CLI / GitHub Action (P0)"]
+    API["FastAPI Webhook Server + Worker (P1)"]
+    UI["Next.js / React Review Dashboard (P1)"]
+  end
+
+  GH --> GHA
+  GL --> GLA
+  BB --> BBA
+  LOC --> LOCA
+  GHA --> NORM
+  GLA --> NORM
+  BBA --> NORM
+  LOCA --> NORM
+
+  NORM --> LEDGER
+  NORM --> INTEL
+  NORM --> SEC
+  INTEL --> BATCH
+  BATCH --> REV
+  SEC --> POST
+  REV <--> Models
+  REV --> POST
+  POST --> LEDGER
+  POST --> EXP
+
+  EXP --> CLI
+  EXP --> GHA
+  EXP --> GLA
+  EXP --> BBA
+  EXP --> API
+  API --> UI
+```
+
+### 3. Layer Boundaries & Planned Repository Structure (Target for Stage C — NOT Created Yet)
+
+```text
+pr-sentinel/
+├── src/pr_sentinel/
+│   ├── core/                  # Pure domain: models, ledger, classifier, batcher, dedup, validator, ranker
+│   ├── intelligence/          # Tree-sitter parser wrappers, symbol extraction, import/dependency graph
+│   ├── security/              # Subprocess/sandbox runners: gitleaks, osv-scanner, opengrep/semgrep-ce, redaction
+│   ├── providers/
+│   │   ├── git/               # GitProviderAdapter protocol + local, github (P0), gitlab/bitbucket (P1)
+│   │   └── llm/               # ModelProvider protocol + mock, ollama, openai_compat (P0)
+│   ├── storage/               # CheckpointStore protocol + sqlite (P0), postgres (P1)
+│   ├── exporters/             # markdown, json, sarif_v210, (gitlab_codeclimate P1)
+│   ├── pipeline/              # 18-step orchestrator, retry/circuit-breaker, partial-result builder
+│   └── cli/                   # Typer/argparse entrypoint + benchmark command
+├── schemas/                   # Canonical JSON Schemas (finding, ledger, report, sarif ref)
+├── tests/                     # Unit, contract, prompt-injection, large-diff, offline-egress tests
+├── benchmarks/                # Dataset manifest, harness, fixture specs (no unverified claims)
+├── server/                    # (P1 only) FastAPI webhook receiver + worker entrypoint
+└── web/                       # (P1 only) Next.js + React + Tailwind + shadcn/ui dashboard
+```
+
+### 4. Trust Boundaries
+
+| Boundary | Untrusted Side | Trusted Side | Control |
+|---|---|---|---|
+| **TB-1: Git / Webhook ingress** | Incoming webhook payload, PR title/body, repo URL | PR Sentinel control plane | HMAC/token verification, replay check, repo/host allowlist, SSRF guard |
+| **TB-2: Repo content → Engine** | Source files, comments, commit messages, symlinks, diffs | Parser, graph builder, LLM prompts | Path-traversal check, no symlink escape, size/depth limits, no code execution |
+| **TB-3: Engine → Deterministic scanners** | Untrusted files scanned by CLI binaries | Scanner subprocess | Argv list (no `shell=True`), resource limits (`rlimit`/timeout/mem), read-only mount, isolated container in server mode |
+| **TB-4: Engine → LLM prompt** | Diff hunks + comments containing indirect prompt injection | System policy & output parser | Strict delimiters, read-only tool policy (no tool side effects), JSON schema parsing, evidence validator |
+| **TB-5: Engine → Outbound publisher** | Generated PR comments & SARIF | Git platform / developer browser | Secret redaction, markdown image/link stripping (prevent exfil pixels), idempotent comment markers, dry-run default |
+
+---
+
+## Part 2 — HERO Team Architecture (Preserved Verbatim from SCALE + HERO v1.0)
+
+### Concept
+
+HERO is the accountable coordinator. Specialist skills are bounded roles. Shared project files are the source of truth. Stage gates prevent incomplete work from silently moving forward.
+
+```mermaid
+flowchart TD
+  U[User / Product owner] --> H[HERO Orchestrator]
+  H --> C[Classify request and SCALE stage]
+  C --> T[Task graph + acceptance criteria]
+  T --> R[Research Specialist]
+  T --> P[Product Discovery]
+  T --> UX[UI/UX Specialist]
+  T --> ENG[Software Engineering]
+  T --> QS[Quality + Security]
+  T --> DEV[Automation + DevOps]
+  T --> G[Launch + Growth]
+  R --> H
+  P --> H
+  UX --> H
+  ENG --> H
+  QS --> H
+  DEV --> H
+  G --> H
+  H --> K[Shared project knowledge]
+  K --> V[Verified integrated deliverables]
+  V --> U
+```
+
+### Core roles
+
+| Skill | Owns | Does not own |
+|---|---|---|
+| HERO Orchestrator | Scope, task graph, routing, integration, gates, status | Pretending unavailable tools or independent agents exist |
+| Research Specialist | Source discovery, comparison and evidence log | Making product decisions without context |
+| Product Discovery | Problem framing, user needs, PRD and acceptance criteria | Choosing implementation details without engineering input |
+| UI/UX Specialist | Journeys, information architecture, interaction and design system | Declaring backend behavior implemented |
+| Software Engineering | Frontend/backend/API/database code and engineering notes | Self-approving high-risk security or production changes |
+| Quality + Security | Test strategy, review, defect evidence, threat/privacy/accessibility checks | Claiming full compliance from a limited review |
+| Automation + DevOps | CI/CD, operational workflows, observability and recovery | Deploying production or incurring costs without approval |
+| Launch + Growth | Release planning, onboarding, distribution, metrics and business hypotheses | Guaranteeing revenue or manipulating users |
+
+### Delegation rules
+
+1. A task has one accountable owner.
+2. The owner identifies dependencies and files/interfaces touched before editing.
+3. Independent research, UX exploration and isolated test planning may run in parallel.
+4. Shared-file edits, schema changes and API contract changes require coordination.
+5. The specialist returns the completed artifact, verification evidence, open questions and handoff target.
+6. HERO reviews acceptance criteria and integrates results.
+7. If two specialists disagree, HERO records the alternatives, trade-offs and decision owner in `DECISIONS.md`.
+
+### Handoff status lifecycle
+
+`TODO → IN PROGRESS → UNDER REVIEW → APPROVED → DONE`
+
+Use `BLOCKED` if a dependency, missing permission, missing input or tool limitation prevents progress. A blocked task must name its blocker and the action needed to unblock it.
+
+### Execution modes
+
+- **Native multi-agent:** use actual platform-supported sub-agents and preserve task IDs/handoffs.
+- **Tools-assisted single agent:** use tools directly, keeping role boundaries and explicit review passes.
+- **Chat-only:** simulate specialist perspectives sequentially. Label this as simulated work; never imply separate agents executed tasks.
+
+### Source of truth
+
+- Current status: `PROJECT_STATE.md`
+- Tasks and ownership: `TASK_BOARD.md`
+- Durable decisions: `DECISIONS.md`
+- Research evidence: `RESEARCH_LOG.md`
+- Stage process: `SCALE-PLAYBOOK.md`

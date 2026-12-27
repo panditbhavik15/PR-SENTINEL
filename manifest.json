@@ -1,0 +1,44 @@
+{
+  "name": "SCALE + HERO — PR Sentinel",
+  "version": "1.0.0",
+  "project": "PR Sentinel",
+  "repository": "https://github.com/panditbhavik15/PR-SENTINEL.git",
+  "scale_stage": "S — SETUP",
+  "setup_gate_status": "CONDITIONAL PASS",
+  "created": "2026-12-25",
+  "updated": "2026-12-27",
+  "execution_mode": "tools-assisted single agent (specialist roles simulated sequentially by HERO)",
+  "license_status": "pending owner approval (recommended: Apache-2.0)",
+  "skill_count": 8,
+  "skills": [
+    "hero-orchestrator",
+    "research-specialist",
+    "product-discovery",
+    "ui-ux-specialist",
+    "software-engineering",
+    "quality-security",
+    "automation-devops",
+    "launch-growth"
+  ],
+  "category_packs": [
+    {
+      "name": "ai-code-review",
+      "path": "category-packs/ai-code-review",
+      "skill_count": 10,
+      "skills": [
+        "github-integration",
+        "gitlab-integration",
+        "bitbucket-integration",
+        "large-pr-analysis",
+        "repository-code-intelligence",
+        "ai-review-engineering",
+        "security-code-review",
+        "false-positive-evaluation",
+        "benchmark-engineering",
+        "model-provider-integration"
+      ]
+    }
+  ],
+  "platform": "platform-neutral Agent Skills-style structure",
+  "execution_claim": "Stage S setup documentation, specs, and skills only; zero application code, servers, integrations, containers, cloud resources, or benchmarks have been executed."
+}

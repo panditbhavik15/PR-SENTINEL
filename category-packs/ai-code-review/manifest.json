@@ -1,0 +1,21 @@
+{
+  "name": "ai-code-review",
+  "version": "1.0.0",
+  "project": "PR Sentinel",
+  "created": "2026-12-27",
+  "format": "portable Agent Skills (name + description frontmatter only, per DEC-001)",
+  "skill_count": 10,
+  "skills": [
+    "github-integration",
+    "gitlab-integration",
+    "bitbucket-integration",
+    "large-pr-analysis",
+    "repository-code-intelligence",
+    "ai-review-engineering",
+    "security-code-review",
+    "false-positive-evaluation",
+    "benchmark-engineering",
+    "model-provider-integration"
+  ],
+  "replaces_core_skills": false
+}
