@@ -285,6 +285,31 @@ class SQLiteCheckpointStore:
         """Return True if delivery is new; False if duplicate replay."""
         if not delivery_id:
             return True
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO webhook_deliveries (delivery_id, provider, received_at) VALUES (?, ?, ?)",
+                    (delivery_id, provider, utc_now_iso()),
+                )
+                self._conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def record_feedback(self, run_id: str, finding_id: str, verdict: str, note: str = "") -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO finding_feedback (run_id, finding_id, verdict, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                (run_id, finding_id, verdict, note[:500], utc_now_iso()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def delete_run(self, run_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM finding_feedback WHERE run_id=?", (run_id,))
+                cur = self._conn.execute("DELETE FROM review_runs WHERE run_id=?", (run_id,))
             return cur.rowcount > 0
 
     def purge_older_than(self, days: int) -> int:

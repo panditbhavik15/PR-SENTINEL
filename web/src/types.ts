@@ -347,7 +347,7 @@ export interface FixQualityScore {
   rationale: string[];
 }
 
-export interface FixProposal {
+export interface AutoFixProposal {
   fix_id: string;
   run_id: string;
   finding_id: string;

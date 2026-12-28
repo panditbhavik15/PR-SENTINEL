@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Eye, Play, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { api } from './api';
-import type { AutoFixMetrics, FixAuditEntry, FixProposal, ReviewResult } from './types';
+import type { AutoFixMetrics, AutoFixProposal, FixAuditEntry, ReviewResult } from './types';
 
 const STATUS_BADGE: Record<string, string> = {
   VALIDATED: 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200',
@@ -28,10 +28,10 @@ interface Props {
 }
 
 export function AutoFixPanel({ activeRun, workspacePath, modelProvider, onNotice, onError }: Props) {
-  const [fixes, setFixes] = useState<FixProposal[]>([]);
+  const [fixes, setFixes] = useState<AutoFixProposal[]>([]);
   const [metrics, setMetrics] = useState<AutoFixMetrics | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{ proposal: FixProposal; audit: FixAuditEntry[] } | null>(null);
+  const [preview, setPreview] = useState<{ proposal: AutoFixProposal; audit: FixAuditEntry[] } | null>(null);
   const [sevFilter, setSevFilter] = useState('ALL');
   const [langFilter, setLangFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');

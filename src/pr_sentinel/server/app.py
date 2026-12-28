@@ -26,11 +26,6 @@ from pr_sentinel.agents.memory import (
     record_accepted_fix_memory,
     record_feedback_memory,
 )
-from pr_sentinel.config import SentinelConfig, load_config
-from pr_sentinel.core.engine import ReviewEngine
-from pr_sentinel.core.models import FixProposal, ReviewResult
-from pr_sentinel.core.redaction import redact_secrets
-from pr_sentinel.errors import SecurityPolicyError, SentinelError
 from pr_sentinel.autofix.engine import AutoFixEngine
 from pr_sentinel.autonomous.agents import CoordinatorAgent
 from pr_sentinel.autonomous.indexer import RepositoryIntelligenceEngine
@@ -38,7 +33,9 @@ from pr_sentinel.autonomous.models import RepoEvent, RepoEventType
 from pr_sentinel.autonomous.monitor import RepositoryMonitor
 from pr_sentinel.config import SentinelConfig, load_config
 from pr_sentinel.core.engine import ReviewEngine
-from pr_sentinel.errors import AutoFixError, AutonomousError, SecurityPolicyError
+from pr_sentinel.core.models import FixProposal, ReviewResult
+from pr_sentinel.core.redaction import redact_secrets
+from pr_sentinel.errors import AutoFixError, AutonomousError, SecurityPolicyError, SentinelError
 from pr_sentinel.exporters.json_export import export_json
 from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
@@ -773,7 +770,7 @@ def create_app(
             return _error(404 if "unknown fix_id" in str(exc) else 400, "AUTOFIX_ERROR", str(exc))
 
     @app.post("/api/v1/fixes/{fix_id}/apply", dependencies=[Depends(require_api_auth)])
-    def apply_fix(fix_id: str, req: ApplyFixRequest) -> Any:
+    def apply_autofix(fix_id: str, req: ApplyFixRequest) -> Any:
         workspace = Path(req.workspace_path).resolve()
         if not workspace.is_dir():
             return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
