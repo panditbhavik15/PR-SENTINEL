@@ -31,6 +31,10 @@ from pr_sentinel.core.engine import ReviewEngine
 from pr_sentinel.core.models import FixProposal, ReviewResult
 from pr_sentinel.core.redaction import redact_secrets
 from pr_sentinel.errors import SecurityPolicyError, SentinelError
+from pr_sentinel.autofix.engine import AutoFixEngine
+from pr_sentinel.config import SentinelConfig, load_config
+from pr_sentinel.core.engine import ReviewEngine
+from pr_sentinel.errors import AutoFixError, SecurityPolicyError
 from pr_sentinel.exporters.json_export import export_json
 from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
@@ -117,6 +121,43 @@ def _result_payload(result: ReviewResult) -> dict[str, Any]:
         if isinstance(proposal, dict):
             proposal.pop("new_content", None)
     return data
+class GenerateFixRequest(BaseModel):
+    run_id: str
+    finding_id: str | None = None
+    finding_ids: list[str] | None = None
+    workspace_path: str = "."
+    model_provider: str | None = None
+    regenerate: bool = False
+    feedback: str = ""
+    allow_protected: bool = False
+    actor: str = "developer"
+
+
+class ValidateFixRequest(BaseModel):
+    workspace_path: str = "."
+    test_command: list[str] | None = None
+    allow_protected: bool = False
+    actor: str = "developer"
+
+
+class ApplyFixRequest(BaseModel):
+    workspace_path: str = "."
+    approved: bool = False
+    allow_protected: bool = False
+    require_validated: bool = True
+    actor: str = "developer"
+
+
+class RejectFixRequest(BaseModel):
+    reason: str = ""
+    actor: str = "developer"
+
+
+class RegenerateFixRequest(BaseModel):
+    workspace_path: str = "."
+    feedback: str = ""
+    model_provider: str | None = None
+    actor: str = "developer"
 
 
 def _build_model_provider(config: SentinelConfig, override: str | None = None) -> ModelProvider:
@@ -606,6 +647,151 @@ def create_app(
         if not db.delete_run(run_id):
             return _error(404, "NOT_FOUND", f"unknown run_id {run_id!r}")
         return {"deleted": run_id}
+
+    # ---- Intelligent Auto-Fix Engine routes -----------------------------
+    def _autofix_engine(provider_override: str | None = None) -> AutoFixEngine:
+        return AutoFixEngine(
+            model_provider=_build_model_provider(cfg, provider_override),
+            store=db,
+            config=cfg.autofix,
+            offline=cfg.offline,
+            provider_timeout_s=cfg.limits.provider_timeout_s,
+            max_retries=cfg.limits.max_retries,
+        )
+
+    @app.get("/api/v1/fixes/metrics", dependencies=[Depends(require_api_auth)])
+    def get_fix_metrics(run_id: str = Query(default="")) -> dict[str, Any]:
+        return _autofix_engine().metrics(run_id=run_id or None).model_dump(mode="json")
+
+    @app.get("/api/v1/fixes", dependencies=[Depends(require_api_auth)])
+    def list_fixes(
+        run_id: str = Query(default=""),
+        severity: str = Query(default=""),
+        language: str = Query(default=""),
+        status: str = Query(default=""),
+        risk_level: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, Any]:
+        items = db.list_fix_proposals(
+            run_id=run_id or None,
+            severity=severity or None,
+            language=language or None,
+            status=status or None,
+            risk_level=risk_level or None,
+            limit=limit,
+        )
+        return {"count": len(items), "fixes": [p.model_dump(mode="json") for p in items]}
+
+    @app.get("/api/v1/fixes/{fix_id}", dependencies=[Depends(require_api_auth)])
+    def get_fix(fix_id: str) -> Any:
+        try:
+            return _autofix_engine().preview_fix(fix_id)
+        except AutoFixError as exc:
+            return _error(404, "NOT_FOUND", str(exc))
+
+    @app.get("/api/v1/fixes/{fix_id}/preview", dependencies=[Depends(require_api_auth)])
+    def preview_fix(fix_id: str) -> Any:
+        try:
+            return _autofix_engine().preview_fix(fix_id)
+        except AutoFixError as exc:
+            return _error(404, "NOT_FOUND", str(exc))
+
+    @app.post("/api/v1/fixes/generate", dependencies=[Depends(require_api_auth)], status_code=201)
+    def generate_fixes(req: GenerateFixRequest) -> Any:
+        run = db.get_result(req.run_id)
+        if run is None:
+            return _error(404, "NOT_FOUND", f"unknown run_id {req.run_id!r}")
+        workspace = Path(req.workspace_path).resolve()
+        if not workspace.is_dir():
+            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+        targets = run.findings
+        if req.finding_id:
+            targets = [f for f in targets if f.finding_id == req.finding_id]
+        elif req.finding_ids:
+            wanted = set(req.finding_ids)
+            targets = [f for f in targets if f.finding_id in wanted]
+        if not targets:
+            return _error(404, "FINDING_NOT_FOUND", "no matching findings found in run")
+
+        engine = _autofix_engine(req.model_provider)
+        try:
+            if len(targets) == 1:
+                prop = engine.generate_fix(
+                    req.run_id,
+                    targets[0],
+                    workspace,
+                    regenerate=req.regenerate,
+                    feedback=req.feedback,
+                    allow_protected=req.allow_protected,
+                    actor=req.actor,
+                )
+                return {"fixes": [prop.model_dump(mode="json")], "errors": []}
+            props, errs = engine.generate_fixes_concurrent(req.run_id, targets, workspace, actor=req.actor)
+            return {"fixes": [p.model_dump(mode="json") for p in props], "errors": errs}
+        except SecurityPolicyError as exc:
+            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+        except AutoFixError as exc:
+            return _error(400, "AUTOFIX_ERROR", str(exc))
+
+    @app.post("/api/v1/fixes/{fix_id}/validate", dependencies=[Depends(require_api_auth)])
+    def validate_fix(fix_id: str, req: ValidateFixRequest) -> Any:
+        workspace = Path(req.workspace_path).resolve()
+        if not workspace.is_dir():
+            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+        try:
+            prop = _autofix_engine().validate_fix(
+                fix_id,
+                workspace,
+                test_command=req.test_command,
+                allow_protected=req.allow_protected,
+                actor=req.actor,
+            )
+            return prop.model_dump(mode="json")
+        except AutoFixError as exc:
+            return _error(404 if "unknown fix_id" in str(exc) else 400, "AUTOFIX_ERROR", str(exc))
+
+    @app.post("/api/v1/fixes/{fix_id}/apply", dependencies=[Depends(require_api_auth)])
+    def apply_fix(fix_id: str, req: ApplyFixRequest) -> Any:
+        workspace = Path(req.workspace_path).resolve()
+        if not workspace.is_dir():
+            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+        try:
+            prop = _autofix_engine().apply_fix(
+                fix_id,
+                workspace,
+                approved=req.approved,
+                allow_protected=req.allow_protected,
+                require_validated=req.require_validated,
+                actor=req.actor,
+            )
+            return prop.model_dump(mode="json")
+        except SecurityPolicyError as exc:
+            return _error(403, "APPROVAL_OR_POLICY_REQUIRED", str(exc))
+        except AutoFixError as exc:
+            return _error(404 if "unknown fix_id" in str(exc) else 409, "AUTOFIX_ERROR", str(exc))
+
+    @app.post("/api/v1/fixes/{fix_id}/reject", dependencies=[Depends(require_api_auth)])
+    def reject_fix(fix_id: str, req: RejectFixRequest) -> Any:
+        try:
+            prop = _autofix_engine().reject_fix(fix_id, reason=req.reason, actor=req.actor)
+            return prop.model_dump(mode="json")
+        except AutoFixError as exc:
+            return _error(404, "NOT_FOUND", str(exc))
+
+    @app.post("/api/v1/fixes/{fix_id}/regenerate", dependencies=[Depends(require_api_auth)])
+    def regenerate_fix(fix_id: str, req: RegenerateFixRequest) -> Any:
+        workspace = Path(req.workspace_path).resolve()
+        if not workspace.is_dir():
+            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+        try:
+            prop = _autofix_engine(req.model_provider).regenerate_fix(
+                fix_id, workspace, feedback=req.feedback, actor=req.actor
+            )
+            return prop.model_dump(mode="json")
+        except SecurityPolicyError as exc:
+            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+        except AutoFixError as exc:
+            return _error(404 if "unknown fix_id" in str(exc) else 400, "AUTOFIX_ERROR", str(exc))
 
     if STATIC_DIR.is_dir():
         assets_dir = STATIC_DIR / "assets"

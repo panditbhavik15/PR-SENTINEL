@@ -73,6 +73,8 @@ FindingCategory = Literal[
     "test_quality",
     "cross_file",
     "maintainability",
+    "missing_tests",
+    "configuration",
     "security",
     "secret",
     "dependency",

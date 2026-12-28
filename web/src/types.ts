@@ -6,6 +6,7 @@ export type Screen =
   | 'detail'
   | 'files'
   | 'findings'
+  | 'autofix'
   | 'security'
   | 'agents'
   | 'fixes'
@@ -312,4 +313,105 @@ export interface SafeConfig {
   limits: Record<string, number>;
   policy: Record<string, unknown>;
   intelligence?: Record<string, unknown>;
+}
+
+export interface ValidationStepResult {
+  step: string;
+  status: 'PASSED' | 'FAILED' | 'SKIPPED' | 'UNAVAILABLE';
+  duration_ms: number;
+  command: string;
+  summary: string;
+  error_output: string;
+}
+
+export interface SideBySideFileDiff {
+  file_path: string;
+  language: string;
+  original_code: string;
+  updated_code: string;
+  unified_diff: string;
+  lines_added: number;
+  lines_deleted: number;
+}
+
+export interface FixQualityScore {
+  correctness: number;
+  test_impact: number;
+  security_impact: number;
+  complexity_score: number;
+  regression_risk: 'low' | 'medium' | 'high' | 'critical';
+  confidence_score: number;
+  uncalibrated_estimate: boolean;
+  disclaimer: string;
+  rationale: string[];
+}
+
+export interface FixProposal {
+  fix_id: string;
+  run_id: string;
+  finding_id: string;
+  finding_title: string;
+  category: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+  language: string;
+  status: 'PENDING' | 'GENERATED' | 'VALIDATING' | 'VALIDATED' | 'VALIDATION_FAILED' | 'APPLIED' | 'REJECTED';
+  root_cause: string;
+  rationale: string;
+  risk_level: 'low' | 'medium' | 'high' | 'critical';
+  risk_reasons: string[];
+  affected_files: string[];
+  original_code: string;
+  updated_code: string;
+  unified_diff: string;
+  side_by_side: SideBySideFileDiff[];
+  validation_steps: ValidationStepResult[];
+  baseline_comparison: {
+    baseline_passed: boolean;
+    patched_passed: boolean;
+    new_failures: string[];
+    resolved_issues: string[];
+    pre_existing_failures: string[];
+  } | null;
+  quality: FixQualityScore | null;
+  provider_id: string;
+  model_name: string;
+  tokens_in: number;
+  tokens_out: number;
+  estimated_cost_usd: number;
+  generation_ms: number;
+  validation_ms: number;
+  attempt: number;
+  cache_hit: boolean;
+  error_detail: string;
+  injection_signals_count: number;
+  approval_required: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FixAuditEntry {
+  audit_id: string;
+  fix_id: string;
+  run_id: string;
+  action: string;
+  actor: string;
+  status: string;
+  patch_sha256: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface AutoFixMetrics {
+  issues_detected: number;
+  fixes_generated: number;
+  fixes_validated: number;
+  fixes_applied: number;
+  fixes_rejected: number;
+  failed_validations: number;
+  success_rate_pct: number;
+  avg_validation_ms: number;
+  total_tokens_in: number;
+  total_tokens_out: number;
+  total_estimated_cost_usd: number;
+  cache_hits: number;
 }

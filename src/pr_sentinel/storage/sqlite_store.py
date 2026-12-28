@@ -38,6 +38,7 @@ class SQLiteCheckpointStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
         self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.execute("PRAGMA busy_timeout = 5000;")
         self.schema_version = apply_migrations(self._conn)
@@ -548,3 +549,147 @@ class SQLiteCheckpointStore:
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    # ---- Auto-Fix persistence, cache, and audit trail (thread-safe) ----
+    def save_fix_proposal(self, proposal: Any, *, cache_key: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO fix_proposals (
+                    fix_id, run_id, finding_id, status, risk_level, language, severity,
+                    cache_key, proposal_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fix_id) DO UPDATE SET
+                    status=excluded.status,
+                    risk_level=excluded.risk_level,
+                    proposal_json=excluded.proposal_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    proposal.fix_id,
+                    proposal.run_id,
+                    proposal.finding_id,
+                    proposal.status.value,
+                    proposal.risk_level,
+                    proposal.language,
+                    proposal.severity,
+                    cache_key,
+                    proposal.model_dump_json(),
+                    proposal.created_at,
+                    proposal.updated_at,
+                ),
+            )
+            self._conn.commit()
+
+    def get_fix_proposal(self, fix_id: str) -> Any:
+        from pr_sentinel.autofix.models import FixProposal
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT proposal_json FROM fix_proposals WHERE fix_id=?", (fix_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return FixProposal.model_validate_json(str(row["proposal_json"]))
+
+    def list_fix_proposals(
+        self,
+        *,
+        run_id: str | None = None,
+        severity: str | None = None,
+        language: str | None = None,
+        status: str | None = None,
+        risk_level: str | None = None,
+        limit: int = 200,
+    ) -> list[Any]:
+        from pr_sentinel.autofix.models import FixProposal
+
+        run_f = run_id or None
+        sev_f = severity.lower() if severity else None
+        lang_f = language.lower() if language else None
+        status_f = status.upper() if status else None
+        risk_f = risk_level.lower() if risk_level else None
+        lim = max(1, min(1000, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT proposal_json FROM fix_proposals
+                WHERE (? IS NULL OR run_id=?)
+                  AND (? IS NULL OR severity=?)
+                  AND (? IS NULL OR language=?)
+                  AND (? IS NULL OR status=?)
+                  AND (? IS NULL OR risk_level=?)
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (run_f, run_f, sev_f, sev_f, lang_f, lang_f, status_f, status_f, risk_f, risk_f, lim),
+            ).fetchall()
+            return [FixProposal.model_validate_json(str(r["proposal_json"])) for r in rows]
+
+    def get_cached_fix(self, cache_key: str) -> tuple[dict[str, Any], int, int] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response_json, tokens_in, tokens_out FROM fix_cache WHERE cache_key=?",
+                (cache_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            return json.loads(str(row["response_json"])), int(row["tokens_in"]), int(row["tokens_out"])
+
+    def put_cached_fix(
+        self,
+        cache_key: str,
+        model_provider: str,
+        model_name: str,
+        response: dict[str, Any],
+        tokens_in: int,
+        tokens_out: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO fix_cache (cache_key, model_provider, model_name, response_json, tokens_in, tokens_out, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    response_json=excluded.response_json,
+                    tokens_in=excluded.tokens_in,
+                    tokens_out=excluded.tokens_out,
+                    created_at=excluded.created_at
+                """,
+                (cache_key, model_provider, model_name, json.dumps(response), tokens_in, tokens_out, utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def record_fix_audit(self, entry: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO fix_audit_log (audit_id, fix_id, run_id, action, actor, status, patch_sha256, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.audit_id,
+                    entry.fix_id,
+                    entry.run_id,
+                    entry.action,
+                    entry.actor,
+                    entry.status,
+                    entry.patch_sha256,
+                    entry.detail,
+                    entry.created_at,
+                ),
+            )
+            self._conn.commit()
+
+    def list_fix_audit(self, fix_id: str) -> list[Any]:
+        from pr_sentinel.autofix.models import FixAuditEntry
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT audit_id, fix_id, run_id, action, actor, status, patch_sha256, detail, created_at
+                FROM fix_audit_log WHERE fix_id=? ORDER BY created_at DESC
+                """,
+                (fix_id,),
+            ).fetchall()
+            return [FixAuditEntry(**dict(r)) for r in rows]

@@ -1,4 +1,6 @@
 import type {
+  AutoFixMetrics,
+  FixAuditEntry,
   FixProposal,
   JobSnapshot,
   ReadyStatus,
@@ -79,4 +81,46 @@ export const api = {
     }),
   exportUrl: (runId: string, format: 'markdown' | 'json' | 'sarif' | 'codeclimate') =>
     `/api/v1/runs/${encodeURIComponent(runId)}/export?format=${format}`,
+  fixMetrics: (runId = '') =>
+    fetchJson<AutoFixMetrics>(`/api/v1/fixes/metrics${runId ? `?run_id=${encodeURIComponent(runId)}` : ''}`),
+  listFixes: (filters: { run_id?: string; severity?: string; language?: string; status?: string; risk_level?: string }) => {
+    const q = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v && v !== 'ALL') q.set(k, v);
+    });
+    const qs = q.toString();
+    return fetchJson<{ count: number; fixes: FixProposal[] }>(`/api/v1/fixes${qs ? `?${qs}` : ''}`);
+  },
+  previewFix: (fixId: string) =>
+    fetchJson<{ proposal: FixProposal; audit: FixAuditEntry[] }>(`/api/v1/fixes/${encodeURIComponent(fixId)}/preview`),
+  generateFixes: (body: {
+    run_id: string;
+    finding_id?: string;
+    workspace_path: string;
+    model_provider?: string;
+    feedback?: string;
+  }) => fetchJson<{ fixes: FixProposal[]; errors: { finding_id: string; error: string }[] }>('/api/v1/fixes/generate', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }),
+  validateFix: (fixId: string, workspace_path: string) =>
+    fetchJson<FixProposal>(`/api/v1/fixes/${encodeURIComponent(fixId)}/validate`, {
+      method: 'POST',
+      body: JSON.stringify({ workspace_path }),
+    }),
+  applyAutofix: (fixId: string, workspace_path: string, approved: boolean) =>
+    fetchJson<FixProposal>(`/api/v1/fixes/${encodeURIComponent(fixId)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify({ workspace_path, approved }),
+    }),
+  rejectFix: (fixId: string, reason = '') =>
+    fetchJson<FixProposal>(`/api/v1/fixes/${encodeURIComponent(fixId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  regenerateFix: (fixId: string, workspace_path: string, feedback = '', model_provider?: string) =>
+    fetchJson<FixProposal>(`/api/v1/fixes/${encodeURIComponent(fixId)}/regenerate`, {
+      method: 'POST',
+      body: JSON.stringify({ workspace_path, feedback, model_provider }),
+    }),
 };

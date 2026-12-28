@@ -66,7 +66,16 @@ Build outputs directly into `src/pr_sentinel/server/static/` (gitignored).
 .\.venv\Scripts\python.exe -m pr_sentinel.cli.main serve --host 127.0.0.1 --port 8000
 ```
 
-CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`, `fix apply` (requires `--approve`), and `memory list|delete|convention`.
+CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`, `fix apply` (requires `--approve`), `memory list|delete|convention`, and `autofix` (`generate`, `validate`, `preview`, `apply --yes`, `reject`, `list`, `metrics`).
+
+## Phase 4 — Intelligent Auto-Fix Engine
+- **Detection & multi-language fix generation (`src/pr_sentinel/autofix/`):** Extends existing `ReviewFinding` categories (`missing_tests`, `configuration`) and generates structured patches (root cause, rationale, risk estimate, affected files, unified & side-by-side diff, SHA-256 hashes) via configurable `ModelProvider` adapters (`mock` deterministic offline rules, `ollama`, opt-in `openai_compat`).
+- **Isolated sandbox validation (`validator.py`):** Copies the workspace to separate temp directories (excluding `.git`, `node_modules`, `.venv`, `.env*`, `*.pem`, `*.key`), applies the patch only in the sandbox, runs syntax/lint (`py_compile` + `ruff`, `node --check`, `yaml.safe_load`, `json.loads`), type checks (`mypy`/`tsc` when installed), tests (`pytest` when present), and patch safety checks, comparing baseline vs patched and rejecting any new failure or security regression.
+- **Developer approval workflow & never auto-pushes:** Supports **Generate Fix**, **Validate Fix**, **Preview Diff**, **Apply Fix** (requires explicit `approved=True` / `--yes`, `VALIDATED` status, and matching SHA-256 hash), **Reject Fix**, and **Regenerate Fix** (feeds previous validation errors back). Never commits, merges, or pushes automatically.
+- **API routes (protected by `PR_SENTINEL_SERVER_API_TOKEN` when set):**
+  - `GET /api/v1/fixes/metrics`, `GET /api/v1/fixes`, `GET /api/v1/fixes/{fix_id}`, `GET /api/v1/fixes/{fix_id}/preview`
+  - `POST /api/v1/fixes/generate`, `POST /api/v1/fixes/{fix_id}/validate`, `POST /api/v1/fixes/{fix_id}/apply`, `POST /api/v1/fixes/{fix_id}/reject`, `POST /api/v1/fixes/{fix_id}/regenerate`
+- **Dashboard tab:** **Auto-Fix Engine** screen in `web/src/AutoFixPanel.tsx`.
 
 Phase 2 flags: `review --no-multi-agent`, `--no-fixes`, `--no-memory`. Example safe fix flow:
 ```powershell
@@ -126,9 +135,9 @@ New API routes: `/api/v1/jobs` (create, get state, cancel), `/api/v1/runs/{run_i
 
 ## Repository Map
 
-- **Application:** `src/pr_sentinel/` (`core/`, `intelligence/`, `security/`, `providers/git/`, `providers/llm/`, `storage/`, `exporters/`, `server/`, `cli/`)
-- **Web UI (12 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Security Results, Agent Intelligence, Fixes & Regressions, Model Config, Self-Hosting)
-- **Schemas & Ops:** `schemas/`, `scripts/dev.ps1`, `Dockerfile`, `docker-compose.yml` *(Docker files not yet built/tested locally)*
+- **Application:** `src/pr_sentinel/` (`core/`, `autofix/`, `agents/`, `ci/`, `performance/`, `intelligence/`, `security/`, `providers/git/`, `providers/llm/`, `storage/`, `exporters/`, `server/`, `cli/`)
+- **Web UI (13 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Auto-Fix Engine, Security Results, Agent Intelligence, Fixes & Regressions, Model Config, Self-Hosting)
+- **Schemas, CI & Ops:** `schemas/`, `.github/workflows/`, `scripts/dev.ps1`, `Dockerfile`, `docker-compose.yml` *(Docker files not yet built/tested locally)*
 - **Tests & Benchmarks:** `tests/` (architecture boundaries, unit, contract, security, integration/E2E), `benchmarks/` (`fixtures.py`, `runner.py`)
 - **Shared Records & Gates:** `PROJECT_STATE.md`, `TASK_BOARD.md`, `DECISIONS.md`, `RESEARCH_LOG.md`, `SETUP-STAGE-GATE.md`, `CREATION-STAGE-GATE.md`, `manifest.json`
 - **Docs & Specs:** `PROJECT_BRIEF.md`, `PRD.md`, `REQUIREMENTS.md`, `ARCHITECTURE.md`, `SYSTEM-DESIGN.md`, `DATA-MODEL.md`, `API-SPECIFICATION.md`, `TECHNOLOGY-DECISIONS.md`, `DEPLOYMENT-ARCHITECTURE.md`, `THREAT-MODEL.md`, `SECURITY-REQUIREMENTS.md`, `QUALITY-STRATEGY.md`, `RISK-REGISTER.md`, `BENCHMARK-PLAN.md`, `BENCHMARK-DATASET.md`, `EVALUATION-METRICS.md`, `BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`, `SELF-HOSTING-PLAN.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`
@@ -148,5 +157,6 @@ New API routes: `/api/v1/jobs` (create, get state, cancel), `/api/v1/runs/{run_i
 - **Server auth default:** Without `PR_SENTINEL_SERVER_API_TOKEN`, protected API routes accept only loopback clients. Set a token before binding a non-loopback host. Webhooks always fail closed without their configured secrets.
 - **Review once per run:** Each invocation stores its own `run_id`; equivalent inputs share a non-unique `idempotency_key` index. Re-running the same diff is supported.
 - **No proven real-LLM accuracy or max PR size yet:** Synthetic mock pipeline ran up to `50,000` lines in `4.2752s`, which measures CPU pipeline overhead **only** — real-LLM quality and latency benchmarks are `NOT RUN` (`BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`).
-- **Optional tools absent on reference dev host:** `ollama`, `gitleaks`, `osv-scanner`, `opengrep`, and `docker` were not installed during verification.
+- **Optional tools absent on reference dev host:** `tree_sitter` (2 existing unit tests fail without it), `mypy`, `coverage`, `shellcheck`, `ollama`, `gitleaks`, `osv-scanner`, `opengrep`, and `docker` were not installed during Phase 4 local verification.
+- **Auto-Fix mock vs real LLM:** Offline tests exercise deterministic rewrite rules in `MockModelProvider` (`yaml.load`, `shell=True`, `verify=False`, `== None`, bare `except:`, `eval`, JS `var`/`==`); general-purpose semantic fixes require a real configured model (`ollama` or `openai_compat`). No live GitHub/GitLab/Bitbucket tests or remote GitHub Actions runs were executed on this branch.
 - **Security detection is never complete:** Neither deterministic rules nor AI review can guarantee zero missed vulnerabilities. Do not post secrets or real credentials to public issues — see `SECURITY.md`.

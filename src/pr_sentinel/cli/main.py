@@ -405,6 +405,58 @@ def _cmd_serve(args: argparse.Namespace, cfg: SentinelConfig) -> int:
     return 0
 
 
+def _cmd_autofix(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    from pr_sentinel.autofix.engine import AutoFixEngine
+
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        model = _select_model(cfg, getattr(args, "model_provider", None), getattr(args, "model", None))
+        engine = AutoFixEngine(
+            model_provider=model,
+            store=store,
+            config=cfg.autofix,
+            offline=cfg.offline,
+            provider_timeout_s=cfg.limits.provider_timeout_s,
+            max_retries=cfg.limits.max_retries,
+        )
+        act = args.autofix_command
+        if act == "list":
+            items = store.list_fix_proposals(run_id=args.run_id or None, status=args.status or None)
+            print(json.dumps([p.model_dump(mode="json") for p in items], indent=2))
+            return 0
+        if act == "metrics":
+            print(json.dumps(engine.metrics(run_id=args.run_id or None).model_dump(mode="json"), indent=2))
+            return 0
+        if act == "preview":
+            print(json.dumps(engine.preview_fix(args.fix_id), indent=2))
+            return 0
+        if act == "generate":
+            res = store.get_result(args.run_id)
+            if res is None:
+                print(f"ERROR: run {args.run_id!r} not found", file=sys.stderr)
+                return 1
+            findings = [f for f in res.findings if not args.finding_id or f.finding_id == args.finding_id]
+            ws = Path(args.repo_path).resolve()
+            props, errs = engine.generate_fixes_concurrent(args.run_id, findings, ws)
+            print(json.dumps({"fixes": [p.model_dump(mode="json") for p in props], "errors": errs}, indent=2))
+            return 0 if props or not errs else 1
+        if act == "validate":
+            prop = engine.validate_fix(args.fix_id, Path(args.repo_path).resolve())
+            print(json.dumps(prop.model_dump(mode="json"), indent=2))
+            return 0 if prop.status.value == "VALIDATED" else 2
+        if act == "apply":
+            prop = engine.apply_fix(args.fix_id, Path(args.repo_path).resolve(), approved=args.yes)
+            print(json.dumps(prop.model_dump(mode="json"), indent=2))
+            return 0
+        if act == "reject":
+            prop = engine.reject_fix(args.fix_id, reason=args.reason)
+            print(json.dumps(prop.model_dump(mode="json"), indent=2))
+            return 0
+        return 1
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pr-sentinel", description="PR Sentinel AI Code Review CLI")
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML configuration file")
@@ -519,6 +571,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv = sub.add_parser("serve", help="Start local FastAPI server and Web UI")
     p_srv.add_argument("--host", default=None)
     p_srv.add_argument("--port", type=int, default=None)
+
+    p_af = sub.add_parser("autofix", help="Intelligent Auto-Fix Engine commands")
+    af_sub = p_af.add_subparsers(dest="autofix_command", required=True)
+    p_af_gen = af_sub.add_parser("generate", help="Generate fix proposals for a review run")
+    p_af_gen.add_argument("run_id")
+    p_af_gen.add_argument("--finding-id", default="")
+    p_af_gen.add_argument("--repo-path", default=".")
+    p_af_gen.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default=None)
+    p_af_gen.add_argument("--model", default=None)
+    p_af_val = af_sub.add_parser("validate", help="Validate a fix proposal in an isolated sandbox")
+    p_af_val.add_argument("fix_id")
+    p_af_val.add_argument("--repo-path", default=".")
+    p_af_pre = af_sub.add_parser("preview", help="Preview side-by-side diff and audit trail")
+    p_af_pre.add_argument("fix_id")
+    p_af_app = af_sub.add_parser("apply", help="Apply a validated fix (requires --yes; never commits/pushes)")
+    p_af_app.add_argument("fix_id")
+    p_af_app.add_argument("--repo-path", default=".")
+    p_af_app.add_argument("--yes", action="store_true")
+    p_af_rej = af_sub.add_parser("reject", help="Reject a fix proposal")
+    p_af_rej.add_argument("fix_id")
+    p_af_rej.add_argument("--reason", default="")
+    p_af_lst = af_sub.add_parser("list", help="List fix proposals")
+    p_af_lst.add_argument("--run-id", default="")
+    p_af_lst.add_argument("--status", default="")
+    p_af_met = af_sub.add_parser("metrics", help="Show auto-fix KPI metrics")
+    p_af_met.add_argument("--run-id", default="")
     return parser
 
 
@@ -548,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_memory(args, cfg)
         if args.command == "serve":
             return _cmd_serve(args, cfg)
+        if args.command == "autofix":
+            return _cmd_autofix(args, cfg)
         parser.error(f"unknown command: {args.command}")
         return 1
     except SentinelError as exc:

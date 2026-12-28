@@ -55,6 +55,30 @@ _MOCK_RULES: tuple[tuple[str, str, str, str, re.Pattern[str], str], ...] = (
         re.compile(r"(?:==|!=)\s*None\b"),
         "Use 'is None' or 'is not None' to avoid custom __eq__ surprises.",
     ),
+    (
+        "configuration",
+        "TLS verification disabled (verify=False)",
+        "high",
+        "CWE-295",
+        re.compile(r"\bverify\s*=\s*False\b"),
+        "Enable TLS certificate verification (verify=True) or pass a trusted CA bundle.",
+    ),
+    (
+        "security",
+        "Insecure YAML deserialization (yaml.load without SafeLoader)",
+        "high",
+        "CWE-502",
+        re.compile(r"yaml\.load\s*\((?![^)]*SafeLoader)"),
+        "Use yaml.safe_load() instead of yaml.load() to prevent arbitrary object deserialization.",
+    ),
+    (
+        "performance",
+        "Loop indexing via range(len(...)) may obscure iteration or add overhead",
+        "low",
+        "",
+        re.compile(r"\bfor\s+\w+\s+in\s+range\s*\(\s*len\s*\("),
+        "Prefer iterating directly or using enumerate() for clarity and lower overhead.",
+    ),
 )
 
 
@@ -113,8 +137,23 @@ class MockModelProvider:
         if self.return_malformed:
             raise ModelOutputError("mock returned invalid JSON")
 
+        if "PR_SENTINEL_AUTOFIX_REQUEST" in user_payload:
+            parsed = self._generate_mock_autofix(user_payload)
+            raw = json.dumps(parsed)
+            elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+            return StructuredModelResponse(
+                raw_text=raw,
+                parsed_json=parsed,
+                tokens_in=estimate_tokens(user_payload),
+                tokens_out=estimate_tokens(raw),
+                latency_ms=elapsed_ms,
+                tokens_estimated=True,
+            )
+        findings: list[dict[str, Any]] = []
         if json_schema.get("title") == "PR Sentinel Fix Proposal Batch" or "FIX GENERATION" in system_prompt:
-            parsed: dict[str, Any] = {"fixes": self._mock_fix(user_payload)}
+            parsed = {"fixes": self._mock_fix(user_payload)}
+        elif self.canned_findings is not None:
+            findings = list(self.canned_findings)
         else:
             role_match = re.search(r"AGENT ROLE:\s*([a-z_]+)", system_prompt)
             role = role_match.group(1) if role_match else None
@@ -247,3 +286,59 @@ class MockModelProvider:
                         results.append(entry)
                 current_line += 1
         return results
+
+    def _generate_mock_autofix(self, user_payload: str) -> dict[str, Any]:
+        """Deterministic offline fix generator for unit/E2E testing (not a real LLM)."""
+        m_file = re.search(r"TARGET_FILE:\s*(.+)", user_payload)
+        file_path = m_file.group(1).strip() if m_file else "unknown.py"
+        m_code = re.search(r"<target_file_content>\n([\s\S]*?)\n</target_file_content>", user_payload)
+        original = m_code.group(1) if m_code else ""
+        updated = original
+        notes: list[str] = []
+        risk = "low"
+
+        if "yaml.load(" in updated and "SafeLoader" not in updated:
+            updated = re.sub(r"\byaml\.load\s*\(", "yaml.safe_load(", updated)
+            notes.append("Replaced unsafe yaml.load() with yaml.safe_load() (CWE-502).")
+            risk = "low"
+        if "shell=True" in updated:
+            updated = re.sub(r",\s*shell\s*=\s*True", ", shell=False", updated)
+            updated = re.sub(r"shell\s*=\s*True", "shell=False", updated)
+            notes.append("Changed shell=True to shell=False to mitigate command injection (CWE-78).")
+            risk = "medium"
+        if "verify=False" in updated:
+            updated = re.sub(r"\bverify\s*=\s*False\b", "verify=True", updated)
+            notes.append("Enabled TLS certificate verification (verify=True, CWE-295).")
+            risk = "low"
+        if "== None" in updated or "!= None" in updated:
+            updated = re.sub(r"==\s*None\b", "is None", updated)
+            updated = re.sub(r"!=\s*None\b", "is not None", updated)
+            notes.append("Replaced equality None checks with identity checks ('is None' / 'is not None').")
+        if re.search(r"(?m)^\s*except\s*:\s*$", updated):
+            updated = re.sub(r"(?m)^(\s*)except\s*:\s*$", r"\1except Exception:", updated)
+            notes.append("Narrowed bare except clause to 'except Exception:' to avoid swallowing BaseException.")
+        if file_path.endswith(".py") and re.search(r"\beval\s*\(", updated):
+            if "import ast" not in updated:
+                updated = "import ast\n" + updated
+            updated = re.sub(r"\beval\s*\(", "ast.literal_eval(", updated)
+            notes.append("Replaced unsafe eval() with ast.literal_eval() (CWE-95).")
+            risk = "medium"
+        if file_path.endswith((".js", ".jsx", ".ts", ".tsx")) and re.search(r"\bvar\s+", updated):
+            updated = re.sub(r"\bvar\s+", "const ", updated)
+            notes.append("Replaced function-scoped 'var' declaration with block-scoped 'const'.")
+        if file_path.endswith((".js", ".jsx", ".ts", ".tsx")) and " == " in updated:
+            updated = updated.replace(" == ", " === ")
+            notes.append("Replaced loose equality '==' with strict equality '==='.")
+
+        if not notes:
+            updated = original
+            notes.append("No deterministic mock rewrite rule matched; use a real LLM provider for general fixes.")
+
+        return {
+            "root_cause": "[mock-deterministic] " + " ".join(notes),
+            "rationale": "Minimal targeted remediation generated by the deterministic offline mock provider.",
+            "risk_level": risk,
+            "risk_reasons": ["Verify behavior against tests; generated by offline deterministic mock rules."],
+            "updated_code": updated,
+            "affected_files": [file_path],
+        }

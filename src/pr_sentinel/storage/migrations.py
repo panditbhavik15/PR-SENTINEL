@@ -186,6 +186,51 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             ON review_result_cache(expires_at);
         """,
     ),
+    (
+        5,
+        """
+        CREATE TABLE IF NOT EXISTS fix_proposals (
+            fix_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            finding_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            risk_level TEXT NOT NULL,
+            language TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            cache_key TEXT NOT NULL DEFAULT '',
+            proposal_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_fix_proposals_run ON fix_proposals(run_id);
+        CREATE INDEX IF NOT EXISTS idx_fix_proposals_status ON fix_proposals(status);
+
+        CREATE TABLE IF NOT EXISTS fix_audit_log (
+            audit_id TEXT PRIMARY KEY,
+            fix_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            status TEXT NOT NULL,
+            patch_sha256 TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_fix_audit_fix ON fix_audit_log(fix_id);
+
+        CREATE TABLE IF NOT EXISTS fix_cache (
+            cache_key TEXT PRIMARY KEY,
+            model_provider TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            tokens_in INTEGER NOT NULL DEFAULT 0,
+            tokens_out INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        """,
+    ),
 )
 
 

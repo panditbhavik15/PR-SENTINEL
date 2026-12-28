@@ -117,6 +117,21 @@ pr-sentinel/
 | **TB-3: Engine → Deterministic scanners** | Untrusted files scanned by CLI binaries | Scanner subprocess | Argv list (no `shell=True`), resource limits (`rlimit`/timeout/mem), read-only mount, isolated container in server mode |
 | **TB-4: Engine → LLM prompt** | Diff hunks + comments containing indirect prompt injection | System policy & output parser | Strict delimiters, read-only tool policy (no tool side effects), JSON schema parsing, evidence validator |
 | **TB-5: Engine → Outbound publisher** | Generated PR comments & SARIF | Git platform / developer browser | Secret redaction, markdown image/link stripping (prevent exfil pixels), idempotent comment markers, dry-run default |
+| **TB-6: Engine → Auto-Fix sandbox & workspace** | Untrusted repo files, LLM-proposed patches | Developer workspace & host secrets | Path/symlink/allowlist/protected-path validation, temp-dir copy excluding `.env*`/`*.pem`/`*.key`, secret-stripped env (`build_sandbox_env`), baseline-vs-patched rejection of new failures/regressions, explicit `approved=True` + SHA-256 drift check (never auto-commits/pushes), SQLite audit trail |
+
+### 5. Phase 4 Auto-Fix Engine Module (`src/pr_sentinel/autofix/`)
+
+The Auto-Fix Engine sits outside `core/` so hexagonal boundaries remain clean (`core/` keeps zero FastAPI/LLM/SQLite imports):
+
+- `models.py` — `FixStatus`, `RiskLevel`, `ValidationStepResult`, `SideBySideFileDiff`, `FixQualityScore` (uncalibrated heuristic), `BaselineComparison`, `FixProposal`, `FixAuditEntry`, `AutoFixMetrics`.
+- `security.py` — `validate_fix_path`, `build_sandbox_env`, `check_patch_safety`, `sanitize_untrusted_code_for_fix`.
+- `patcher.py` — language detection, SHA-256 hashing, deterministic unified/side-by-side diffs, non-empty/NUL validation, atomic file replacement.
+- `generator.py` — schema-validated patch generation with sliding-window RPM rate limiting, exponential-backoff retries, cache-key lookup, and token/cost accounting.
+- `validator.py` — isolated dual-sandbox (`base` vs `patch`) runner executing `apply_patch`, `lint_syntax`, `type_check`, `tests`, and `security`, rejecting fixes that introduce new failures.
+- `quality.py` — heuristic quality & risk scorer with explicit uncalibrated disclaimer.
+- `engine.py` — `AutoFixEngine` orchestrating bounded concurrent generation (`ThreadPoolExecutor`), validation, preview, explicit approval-gated apply, rejection, regeneration, metrics, and audit logging.
+
+**Storage migration v2 (`src/pr_sentinel/storage/migrations.py`):** Adds `fix_proposals`, `fix_audit_log`, and `fix_cache` tables guarded by `threading.RLock()` in `SQLiteCheckpointStore`.
 
 ---
 

@@ -185,6 +185,37 @@ class CIPolicyConfig(BaseModel):
     block_on_high: bool = True
     block_on_medium: bool = False
     block_on_partial: bool = True
+DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (
+    ".github/workflows/**",
+    ".github/actions/**",
+    ".gitlab-ci.yml",
+    "bitbucket-pipelines.yml",
+    "SECURITY.md",
+    "SECURITY-REQUIREMENTS.md",
+    "THREAT-MODEL.md",
+    "security/**",
+    ".env",
+    ".env.*",
+    "**/*.pem",
+    "**/*.key",
+    "Dockerfile",
+    "docker-compose*.yml",
+)
+
+
+class AutoFixConfig(BaseModel):
+    """Configurable controls for the intelligent Auto-Fix Engine."""
+
+    enabled: bool = True
+    max_concurrency: int = Field(default=4, ge=1, le=16)
+    max_regenerations: int = Field(default=2, ge=0, le=5)
+    validation_timeout_s: float = Field(default=60.0, gt=1.0, le=600.0)
+    enable_cache: bool = True
+    allowed_paths: list[str] = Field(default_factory=list)
+    protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
+    rate_limit_rpm: int = Field(default=60, ge=1, le=6000)
+    token_cost_input_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
+    token_cost_output_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
 
 
 class SentinelConfig(BaseModel):
@@ -237,6 +268,7 @@ class SentinelConfig(BaseModel):
     intelligence: ReviewIntelligenceConfig = Field(default_factory=ReviewIntelligenceConfig)
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     ci_policy: CIPolicyConfig = Field(default_factory=CIPolicyConfig)
+    autofix: AutoFixConfig = Field(default_factory=AutoFixConfig)
 
     @field_validator("model_name")
     @classmethod
@@ -317,6 +349,7 @@ class SentinelConfig(BaseModel):
             "intelligence": self.intelligence.model_dump(),
             "performance": self.performance.model_dump(),
             "ci_policy": self.ci_policy.model_dump(),
+            "autofix": self.autofix.model_dump(),
         }
 
 
@@ -552,6 +585,32 @@ def load_config(config_file: Path | None = None, env: dict[str, str] | None = No
             ci_data[field] = _parse_bool(source_env[env_name], env_name)
     if ci_data:
         data["ci_policy"] = ci_data
+    autofix_data: dict[str, object] = {}
+    existing_af = data.get("autofix")
+    if isinstance(existing_af, dict):
+        autofix_data.update(existing_af)
+    if "PR_SENTINEL_AUTOFIX_ENABLED" in source_env:
+        autofix_data["enabled"] = _parse_bool(source_env["PR_SENTINEL_AUTOFIX_ENABLED"], "PR_SENTINEL_AUTOFIX_ENABLED")
+    if "PR_SENTINEL_AUTOFIX_ENABLE_CACHE" in source_env:
+        autofix_data["enable_cache"] = _parse_bool(
+            source_env["PR_SENTINEL_AUTOFIX_ENABLE_CACHE"], "PR_SENTINEL_AUTOFIX_ENABLE_CACHE"
+        )
+    for env_name, field_name in (
+        ("PR_SENTINEL_AUTOFIX_MAX_CONCURRENCY", "max_concurrency"),
+        ("PR_SENTINEL_AUTOFIX_MAX_REGENERATIONS", "max_regenerations"),
+        ("PR_SENTINEL_AUTOFIX_VALIDATION_TIMEOUT_S", "validation_timeout_s"),
+        ("PR_SENTINEL_AUTOFIX_RATE_LIMIT_RPM", "rate_limit_rpm"),
+        ("PR_SENTINEL_AUTOFIX_COST_IN_PER_1K", "token_cost_input_per_1k"),
+        ("PR_SENTINEL_AUTOFIX_COST_OUT_PER_1K", "token_cost_output_per_1k"),
+    ):
+        if env_name in source_env and source_env[env_name].strip():
+            autofix_data[field_name] = source_env[env_name].strip()
+    if "PR_SENTINEL_AUTOFIX_ALLOWED_PATHS" in source_env and source_env["PR_SENTINEL_AUTOFIX_ALLOWED_PATHS"].strip():
+        autofix_data["allowed_paths"] = [
+            p.strip() for p in source_env["PR_SENTINEL_AUTOFIX_ALLOWED_PATHS"].split(",") if p.strip()
+        ]
+    if autofix_data:
+        data["autofix"] = autofix_data
 
     try:
         return SentinelConfig.model_validate(data)

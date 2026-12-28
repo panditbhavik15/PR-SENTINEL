@@ -97,3 +97,15 @@ class ScannerError(SentinelError):
     """Deterministic security scanner execution or parse failure."""
 
     code = "SCANNER_ERROR"
+
+
+class AutoFixError(SentinelError):
+    """Auto-fix generation, validation, or application failure."""
+
+    code = "AUTOFIX_ERROR"
+
+
+class PatchValidationError(AutoFixError):
+    """Generated patch failed syntax, lint, type, test, or security validation."""
+
+    code = "PATCH_VALIDATION_ERROR"
