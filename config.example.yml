@@ -84,5 +84,30 @@ policy:
   include_context_lines: true
   max_findings: 200
 
+autofix:
+  enabled: true
+  max_concurrency: 4
+  max_regenerations: 2
+  validation_timeout_s: 60.0
+  enable_cache: true
+  rate_limit_rpm: 60
+  allowed_paths: []
+  token_cost_input_per_1k: 0.0
+  token_cost_output_per_1k: 0.0
+
+autonomous:
+  enabled: true
+  max_concurrency: 4
+  task_timeout_s: 90.0
+  max_retries: 2
+  max_index_files: 2000
+  max_index_file_bytes: 262144
+  schedule_interval_s: 0.0
+  auto_publish_comments: false
+  fast_model_provider: ""
+  fast_model_name: ""
+  reasoning_model_provider: ""
+  reasoning_model_name: ""
+
 # For GitHub PR publishing and AI review status, prefer environment variables:
 # PR_SENTINEL_GITHUB_TOKEN, PR_SENTINEL_GITHUB_API_URL.

@@ -477,6 +477,9 @@ def test_fastapi_autonomous_endpoints_and_cli(
 
         raw = json.dumps({"action": "opened", "repository": {"full_name": "acme/api"}, "pull_request": {"number": 1, "base": {"ref": "main"}, "head": {"ref": "feat"}}}).encode("utf-8")
         assert client.post("/api/v1/autonomous/webhooks/github", content=raw, headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "del-1", "X-Hub-Signature-256": "sha256=bad"}).status_code == 401
+        bad_json = b"{not-json"
+        assert client.post("/api/v1/autonomous/webhooks/github", content=bad_json, headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "del-bad-1", "X-Hub-Signature-256": "sha256=bad"}).status_code == 401
+        assert client.post("/api/v1/autonomous/webhooks/github", content=bad_json, headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "del-bad-2", "X-Hub-Signature-256": _sign(bad_json, "whsec")}).status_code == 400
         ok_wh = client.post("/api/v1/autonomous/webhooks/github", content=raw, headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "del-1", "X-Hub-Signature-256": _sign(raw, "whsec")})
         assert ok_wh.status_code == 202
         dup_wh = client.post("/api/v1/autonomous/webhooks/github", content=raw, headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "del-1", "X-Hub-Signature-256": _sign(raw, "whsec")})

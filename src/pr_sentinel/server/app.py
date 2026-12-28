@@ -288,6 +288,8 @@ def create_app(
             "model_routing": cfg.model_routing.model_dump(),
             "performance": cfg.performance.model_dump(),
             "ci_policy": cfg.ci_policy.model_dump(),
+            "autofix": cfg.autofix.model_dump(),
+            "autonomous": cfg.autonomous.model_dump(),
         }
 
     @app.get("/api/v1/config", dependencies=[Depends(require_api_auth)])
@@ -670,7 +672,7 @@ def create_app(
     # ---- Intelligent Auto-Fix Engine routes -----------------------------
     def _autofix_engine(provider_override: str | None = None) -> AutoFixEngine:
         return AutoFixEngine(
-            model_provider=_build_model_provider(cfg, provider_override),
+            model_provider=provider_builder(cfg, provider_override),
             store=db,
             config=cfg.autofix,
             offline=cfg.offline,
@@ -706,14 +708,14 @@ def create_app(
         try:
             return _autofix_engine().preview_fix(fix_id)
         except AutoFixError as exc:
-            return _error(404, "NOT_FOUND", str(exc))
+            return _error(404, "NOT_FOUND", redact_secrets(str(exc))[:300])
 
     @app.get("/api/v1/fixes/{fix_id}/preview", dependencies=[Depends(require_api_auth)])
     def preview_fix(fix_id: str) -> Any:
         try:
             return _autofix_engine().preview_fix(fix_id)
         except AutoFixError as exc:
-            return _error(404, "NOT_FOUND", str(exc))
+            return _error(404, "NOT_FOUND", redact_secrets(str(exc))[:300])
 
     @app.post("/api/v1/fixes/generate", dependencies=[Depends(require_api_auth)], status_code=201)
     def generate_fixes(req: GenerateFixRequest) -> Any:
@@ -722,7 +724,7 @@ def create_app(
             return _error(404, "NOT_FOUND", f"unknown run_id {req.run_id!r}")
         workspace = Path(req.workspace_path).resolve()
         if not workspace.is_dir():
-            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+            return _error(400, "INVALID_WORKSPACE", "workspace directory not found")
         targets = run.findings
         if req.finding_id:
             targets = [f for f in targets if f.finding_id == req.finding_id]
@@ -748,15 +750,15 @@ def create_app(
             props, errs = engine.generate_fixes_concurrent(req.run_id, targets, workspace, actor=req.actor)
             return {"fixes": [p.model_dump(mode="json") for p in props], "errors": errs}
         except SecurityPolicyError as exc:
-            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+            return _error(403, "SECURITY_POLICY_ERROR", redact_secrets(str(exc))[:300])
         except AutoFixError as exc:
-            return _error(400, "AUTOFIX_ERROR", str(exc))
+            return _error(400, "AUTOFIX_ERROR", redact_secrets(str(exc))[:300])
 
     @app.post("/api/v1/fixes/{fix_id}/validate", dependencies=[Depends(require_api_auth)])
     def validate_fix(fix_id: str, req: ValidateFixRequest) -> Any:
         workspace = Path(req.workspace_path).resolve()
         if not workspace.is_dir():
-            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+            return _error(400, "INVALID_WORKSPACE", "workspace directory not found")
         try:
             prop = _autofix_engine().validate_fix(
                 fix_id,
@@ -767,13 +769,14 @@ def create_app(
             )
             return prop.model_dump(mode="json")
         except AutoFixError as exc:
-            return _error(404 if "unknown fix_id" in str(exc) else 400, "AUTOFIX_ERROR", str(exc))
+            msg = redact_secrets(str(exc))[:300]
+            return _error(404 if "unknown fix_id" in msg else 400, "AUTOFIX_ERROR", msg)
 
     @app.post("/api/v1/fixes/{fix_id}/apply", dependencies=[Depends(require_api_auth)])
     def apply_autofix(fix_id: str, req: ApplyFixRequest) -> Any:
         workspace = Path(req.workspace_path).resolve()
         if not workspace.is_dir():
-            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+            return _error(400, "INVALID_WORKSPACE", "workspace directory not found")
         try:
             prop = _autofix_engine().apply_fix(
                 fix_id,
@@ -785,9 +788,10 @@ def create_app(
             )
             return prop.model_dump(mode="json")
         except SecurityPolicyError as exc:
-            return _error(403, "APPROVAL_OR_POLICY_REQUIRED", str(exc))
+            return _error(403, "APPROVAL_OR_POLICY_REQUIRED", redact_secrets(str(exc))[:300])
         except AutoFixError as exc:
-            return _error(404 if "unknown fix_id" in str(exc) else 409, "AUTOFIX_ERROR", str(exc))
+            msg = redact_secrets(str(exc))[:300]
+            return _error(404 if "unknown fix_id" in msg else 409, "AUTOFIX_ERROR", msg)
 
     @app.post("/api/v1/fixes/{fix_id}/reject", dependencies=[Depends(require_api_auth)])
     def reject_fix(fix_id: str, req: RejectFixRequest) -> Any:
@@ -795,29 +799,30 @@ def create_app(
             prop = _autofix_engine().reject_fix(fix_id, reason=req.reason, actor=req.actor)
             return prop.model_dump(mode="json")
         except AutoFixError as exc:
-            return _error(404, "NOT_FOUND", str(exc))
+            return _error(404, "NOT_FOUND", redact_secrets(str(exc))[:300])
 
     @app.post("/api/v1/fixes/{fix_id}/regenerate", dependencies=[Depends(require_api_auth)])
     def regenerate_fix(fix_id: str, req: RegenerateFixRequest) -> Any:
         workspace = Path(req.workspace_path).resolve()
         if not workspace.is_dir():
-            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {workspace}")
+            return _error(400, "INVALID_WORKSPACE", "workspace directory not found")
         try:
             prop = _autofix_engine(req.model_provider).regenerate_fix(
                 fix_id, workspace, feedback=req.feedback, actor=req.actor
             )
             return prop.model_dump(mode="json")
         except SecurityPolicyError as exc:
-            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+            return _error(403, "SECURITY_POLICY_ERROR", redact_secrets(str(exc))[:300])
         except AutoFixError as exc:
-            return _error(404 if "unknown fix_id" in str(exc) else 400, "AUTOFIX_ERROR", str(exc))
+            msg = redact_secrets(str(exc))[:300]
+            return _error(404 if "unknown fix_id" in msg else 400, "AUTOFIX_ERROR", msg)
 
     # ---- Phase 5: Autonomous Repository Intelligence routes -------------
     def _build_coordinator(provider_override: str | None = None) -> CoordinatorAgent:
         fast_name = provider_override or cfg.autonomous.fast_model_provider or cfg.model_provider
         reas_name = provider_override or cfg.autonomous.reasoning_model_provider or fast_name
-        fast_prov = _build_model_provider(cfg, fast_name)
-        reas_prov = _build_model_provider(cfg, reas_name)
+        fast_prov = provider_builder(cfg, fast_name)
+        reas_prov = provider_builder(cfg, reas_name)
         return CoordinatorAgent(
             store=db,
             fast_provider=fast_prov,
@@ -836,9 +841,14 @@ def create_app(
         x_github_delivery: str = Header(default=""),
         x_hub_signature_256: str = Header(default=""),
     ) -> Response:
-        raw = await request.body()
-        payload = json.loads(raw.decode("utf-8")) if raw else {}
-        monitor = RepositoryMonitor(db, webhook_secret=cfg.github_webhook_secret.get_secret_value())
+        raw = await _read_limited_body(request, MAX_WEBHOOK_BYTES)
+        secret = cfg.github_webhook_secret.get_secret_value()
+        if not verify_github_webhook_signature(raw, x_hub_signature_256, secret):
+            return _error(401, "INVALID_SIGNATURE", "missing or invalid GitHub webhook signature")
+        payload = _decode_json_object(raw)
+        if payload is None:
+            return _error(400, "INVALID_PAYLOAD", "GitHub webhook payload must be a JSON object")
+        monitor = RepositoryMonitor(db, webhook_secret=secret)
         try:
             event, is_dup = monitor.parse_github_event(
                 event_name=x_github_event,
@@ -846,13 +856,14 @@ def create_app(
                 payload=payload,
                 raw_body=raw,
                 signature_header=x_hub_signature_256,
-                verify_signature=True,
+                verify_signature=False,
             )
         except SecurityPolicyError as exc:
-            return _error(401, "INVALID_SIGNATURE", str(exc))
+            return _error(401, "INVALID_SIGNATURE", redact_secrets(str(exc))[:300])
         if is_dup:
             return JSONResponse(status_code=200, content={"accepted": False, "duplicate": True})
-        assert event is not None
+        if event is None:
+            return _error(500, "INTERNAL_ERROR", "webhook event could not be parsed")
         return JSONResponse(
             status_code=202,
             content={"accepted": True, "duplicate": False, "event": event.model_dump(mode="json")},
@@ -862,7 +873,7 @@ def create_app(
     def autonomous_index(req: IndexRepoRequest) -> Any:
         ws = Path(req.workspace_path).resolve()
         if not ws.is_dir():
-            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {ws}")
+            return _error(400, "INVALID_WORKSPACE", "workspace directory not found")
         idx = RepositoryIntelligenceEngine(
             db,
             max_files=cfg.autonomous.max_index_files,
@@ -872,7 +883,7 @@ def create_app(
             snap = idx.index_repository(req.repo_id, ws)
             return snap.model_dump(mode="json")
         except SecurityPolicyError as exc:
-            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+            return _error(403, "SECURITY_POLICY_ERROR", redact_secrets(str(exc))[:300])
 
     @app.get("/api/v1/autonomous/index/{repo_id:path}/summary", dependencies=[Depends(require_api_auth)])
     def autonomous_index_summary(repo_id: str) -> dict[str, Any]:
@@ -898,6 +909,8 @@ def create_app(
             repo_id = req.repo_id or Path(req.patch_path).stem
         else:
             ws = Path(req.local_repo_path).resolve()
+            if not ws.is_dir():
+                return _error(400, "INVALID_WORKSPACE", "workspace directory not found")
             repo_id = req.repo_id or ws.name
             target = ReviewTarget(repo_ref=repo_id, local_path=ws, base_ref=req.base_ref, head_ref=req.head_ref)
         try:
@@ -929,11 +942,14 @@ def create_app(
             )
             return res.model_dump(mode="json")
         except SecurityPolicyError as exc:
-            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+            return _error(403, "SECURITY_POLICY_ERROR", redact_secrets(str(exc))[:300])
         except AutonomousError as exc:
-            return _error(400, "AUTONOMOUS_ERROR", str(exc))
-        except Exception as exc:
-            return _error(400, "WORKFLOW_FAILED", str(exc))
+            return _error(400, "AUTONOMOUS_ERROR", redact_secrets(str(exc))[:300])
+        except SentinelError as exc:
+            return _error(400, "WORKFLOW_FAILED", redact_secrets(str(exc))[:300])
+        except Exception:
+            logging.getLogger("pr_sentinel.server").exception("Unexpected error in autonomous workflow")
+            return _error(500, "WORKFLOW_FAILED", "autonomous workflow encountered an unexpected error")
 
     @app.get("/api/v1/autonomous/workflows", dependencies=[Depends(require_api_auth)])
     def autonomous_list_workflows(repo_id: str = Query(default=""), limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:

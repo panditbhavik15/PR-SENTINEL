@@ -4,7 +4,7 @@
 
 > **Open-source, self-hostable, local-first AI code review platform** — built with **SCALE + HERO v1.0**.
 >
-> **Current status:** **`Stage C — CREATION COMPLETE`**, hardened by a security/reliability audit, extended with the **Phase 2 Autonomous Review Intelligence Engine**, and upgraded with the **Phase 3 High-Performance AI Review, Language Freedom & CI/CD** platform (`57/57` tests, `83%` coverage, ruff and mypy clean). Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers with intelligent routing, hybrid security layer, Git adapters, CLI, FastAPI server, Phase 2 agents/fixes/memory/regressions/jobs, Phase 3 caching/routing/CI status policy, GitHub Actions workflows, and 12-screen React UI are implemented and tested locally. **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, Docker image builds, and GitHub Actions workflow runs are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md` and `CI-CD-ARCHITECTURE.md`.
+> **Current status:** **`Stage C — CREATION COMPLETE`**, hardened by a security/reliability audit, extended with **Phase 2 (Review Intelligence)**, **Phase 3 (Model Routing, Caching & CI/CD Platform)**, **Phase 4 (Intelligent Auto-Fix Engine)**, and **Phase 5 (Autonomous Repository Intelligence)** (`PR #4` branch `feat/phase-4-5-autofix-autonomous`, SQLite schema `v6`, 14-screen React UI, ruff clean, web build clean; `73/77` tests passing locally without optional `tree_sitter`, which CI installs via `.[ast,server,dev]`). **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, Docker image builds, and GitHub Actions workflow runs are `NOT RUN` on this Windows host** — see `CREATION-STAGE-GATE.md` and `CI-CD-ARCHITECTURE.md`.
 
 ## Core Differentiators
 1. **Intelligent large PR review (zero silent skips):** Explicit per-file status ledger (`REVIEWED`, `EXCLUDED` with reason, `FAILED` with reason, `PENDING`), Tree-sitter AST parsing (`Python`, `JS`, `TS`, `TSX` + fallback), import/test-pair/shared-symbol graph, context-aware batching, cross-file analysis, explicit limits, and SQLite WAL resumable checkpoints.
@@ -43,7 +43,7 @@ Copy-Item .env.example .env
 ```
 Reports Python version, Tree-sitter availability, local Ollama reachability, and installed scanner binaries (`gitleaks`, `osv-scanner`, `opengrep`).
 
-### 3. Build the 12-Screen Web UI (optional — served directly by FastAPI)
+### 3. Build the 14-Screen Web UI (optional — served directly by FastAPI)
 Requires Node.js + npm (tested on Node `v24.14.1`):
 
 ```powershell
