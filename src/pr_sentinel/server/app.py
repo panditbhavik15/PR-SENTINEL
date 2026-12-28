@@ -40,9 +40,7 @@ from pr_sentinel.providers.git.github import verify_github_webhook_signature
 from pr_sentinel.providers.git.gitlab import verify_gitlab_webhook_token
 from pr_sentinel.providers.git.local import LocalGitAdapter
 from pr_sentinel.providers.llm.base import ModelProvider
-from pr_sentinel.providers.llm.mock import MockModelProvider
-from pr_sentinel.providers.llm.ollama import OllamaModelProvider
-from pr_sentinel.providers.llm.openai_compat import OpenAICompatibleProvider
+from pr_sentinel.providers.llm.factory import build_provider
 from pr_sentinel.security.scanners import GitleaksAdapter, OpengrepAdapter, OsvScannerAdapter
 from pr_sentinel.server.jobs import JobRegistry
 from pr_sentinel.storage.sqlite_store import SQLiteCheckpointStore
@@ -123,20 +121,10 @@ def _result_payload(result: ReviewResult) -> dict[str, Any]:
 
 def _build_model_provider(config: SentinelConfig, override: str | None = None) -> ModelProvider:
     name = override or config.model_provider
-    if name == "mock":
-        return MockModelProvider()
-    if name == "ollama":
-        return OllamaModelProvider(
-            base_url=config.ollama_base_url,
-            model_name=config.model_name,
-        )
-    if name == "openai_compat":
-        return OpenAICompatibleProvider(
-            base_url=config.openai_compat_base_url,
-            model_name=config.model_name,
-            api_key=config.openai_compat_api_key.get_secret_value(),
-        )
-    raise HTTPException(status_code=400, detail=f"unsupported model_provider: {name!r}")
+    try:
+        return build_provider(config, name)
+    except SentinelError as exc:
+        raise HTTPException(status_code=400, detail=exc.code + ": " + str(exc)) from exc
 
 
 def _error(status: int, code: str, message: str, *, retryable: bool = False) -> JSONResponse:
@@ -160,8 +148,9 @@ def create_app(
 ) -> FastAPI:
     cfg = config or load_config()
     db = store or SQLiteCheckpointStore(cfg.db_path)
-    build_provider = provider_factory or _build_model_provider
+    provider_builder = provider_factory or _build_model_provider
     jobs = JobRegistry()
+    job_slots = threading.BoundedSemaphore(cfg.performance.max_concurrent_jobs)
 
     app = FastAPI(title="PR Sentinel", version=__version__, docs_url="/api/docs")
     app.state.config = cfg
@@ -214,7 +203,7 @@ def create_app(
     @app.get("/api/v1/ready")
     def ready() -> dict[str, Any]:
         scanners = [GitleaksAdapter().detect(), OsvScannerAdapter().detect(), OpengrepAdapter().detect()]
-        model = build_provider(cfg, None)
+        model = provider_builder(cfg, None)
         if cfg.offline and model.is_external_egress:
             model_health: dict[str, Any] = {
                 "available": False,
@@ -236,6 +225,9 @@ def create_app(
                 {"name": "bitbucket", "status": "MOCK-TESTED"},
             ],
             "intelligence": cfg.intelligence.model_dump(),
+            "model_routing": cfg.model_routing.model_dump(),
+            "performance": cfg.performance.model_dump(),
+            "ci_policy": cfg.ci_policy.model_dump(),
         }
 
     @app.get("/api/v1/config", dependencies=[Depends(require_api_auth)])
@@ -313,7 +305,7 @@ def create_app(
     @app.post("/api/v1/runs", dependencies=[Depends(require_api_auth)], status_code=201)
     def trigger_local_run(req: TriggerLocalRunRequest) -> Any:
         adapter = LocalGitAdapter()
-        provider = build_provider(cfg, req.model_provider)
+        provider = provider_builder(cfg, req.model_provider)
         prepared = _prepare_run(req)
         if isinstance(prepared, JSONResponse):
             return prepared
@@ -328,6 +320,7 @@ def create_app(
                 offline=cfg.offline,
                 retention_days=cfg.retention_days,
                 intelligence=cfg.intelligence,
+                performance=cfg.performance,
             )
             result = engine.review(diff, workspace=workspace, scanners_only=req.scanners_only)
             return _result_payload(result)
@@ -345,7 +338,17 @@ def create_app(
         workspace: Path | None,
         cancel_token: Any,
     ) -> None:
+        acquired = False
         try:
+            while not acquired:
+                if cancel_token.is_cancelled():
+                    jobs.set_status(job_id, "CANCELLED", detail="cancelled while queued")
+                    return
+                acquired = job_slots.acquire(timeout=0.1)
+            if cancel_token.is_cancelled():
+                jobs.set_status(job_id, "CANCELLED", detail="cancelled while queued")
+                return
+            jobs.set_status(job_id, "RUNNING", detail="review started")
             diff = LocalGitAdapter().fetch_diff(target)
             engine = ReviewEngine(
                 model_provider=provider,
@@ -355,6 +358,7 @@ def create_app(
                 offline=cfg.offline,
                 retention_days=cfg.retention_days,
                 intelligence=cfg.intelligence,
+                performance=cfg.performance,
                 cancel_token=cancel_token,
                 progress_callback=lambda event: jobs.update_progress(job_id, event),
             )
@@ -370,10 +374,13 @@ def create_app(
         except Exception:
             logger.exception("async review job failed unexpectedly")
             jobs.set_status(job_id, "FAILED", detail="review failed", error="internal error")
+        finally:
+            if acquired:
+                job_slots.release()
 
     @app.post("/api/v1/jobs", dependencies=[Depends(require_api_auth)], status_code=202)
     def create_job(req: TriggerLocalRunRequest) -> Any:
-        provider = build_provider(cfg, req.model_provider)
+        provider = provider_builder(cfg, req.model_provider)
         prepared = _prepare_run(req)
         if isinstance(prepared, JSONResponse):
             return prepared

@@ -475,3 +475,76 @@ class SQLiteCheckpointStore:
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    def get_cached_review(self, cache_key: str) -> ReviewResult | None:
+        """Return a non-expired cached ReviewResult for an identical review input."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT result_json, expires_at FROM review_result_cache WHERE cache_key=?",
+                (cache_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            expires_at = row["expires_at"]
+            if expires_at is not None and str(expires_at) <= utc_now_iso():
+                self._conn.execute("DELETE FROM review_result_cache WHERE cache_key=?", (cache_key,))
+                self._conn.commit()
+                return None
+            try:
+                return ReviewResult.model_validate_json(str(row["result_json"]))
+            except ValueError:
+                return None
+
+    def put_cached_review(
+        self,
+        cache_key: str,
+        result: ReviewResult,
+        *,
+        ttl_days: int = 7,
+        model_provider: str = "",
+        model_name: str = "",
+    ) -> None:
+        """Persist a redacted final result for cache reuse until expiry."""
+        expires = (datetime.now(UTC) + timedelta(days=max(1, ttl_days))).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO review_result_cache (
+                    cache_key, result_json, model_provider, model_name, diff_sha256, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    result_json=excluded.result_json,
+                    model_provider=excluded.model_provider,
+                    model_name=excluded.model_name,
+                    diff_sha256=excluded.diff_sha256,
+                    created_at=excluded.created_at,
+                    expires_at=excluded.expires_at
+                """,
+                (
+                    cache_key,
+                    result.model_dump_json(),
+                    model_provider,
+                    model_name,
+                    result.diff_sha256,
+                    utc_now_iso(),
+                    expires,
+                ),
+            )
+            self._conn.commit()
+
+    def clear_review_cache(self) -> int:
+        """Invalidate all cached review results."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM review_result_cache")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def purge_expired_cache(self) -> int:
+        """Remove expired review result cache rows."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM review_result_cache WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (utc_now_iso(),),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)

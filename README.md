@@ -1,8 +1,10 @@
 # PR Sentinel
 
+[![CI](https://github.com/panditbhavik15/PR-SENTINEL/actions/workflows/ci.yml/badge.svg)](https://github.com/panditbhavik15/PR-SENTINEL/actions/workflows/ci.yml)
+
 > **Open-source, self-hostable, local-first AI code review platform** — built with **SCALE + HERO v1.0**.
 >
-> **Current status:** **`Stage C — CREATION COMPLETE`**, hardened by a security/reliability audit and extended with the **Phase 2 Autonomous Review Intelligence Engine** (`49/49` tests, `83%` coverage, ruff and mypy clean). Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers, hybrid security layer, Git adapters, CLI, FastAPI server, Phase 2 agents/fixes/memory/regressions/jobs, and 12-screen React UI are implemented and tested locally. **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, and Docker image builds are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md`.
+> **Current status:** **`Stage C — CREATION COMPLETE`**, hardened by a security/reliability audit, extended with the **Phase 2 Autonomous Review Intelligence Engine**, and upgraded with the **Phase 3 High-Performance AI Review, Language Freedom & CI/CD** platform (`57/57` tests, `83%` coverage, ruff and mypy clean). Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers with intelligent routing, hybrid security layer, Git adapters, CLI, FastAPI server, Phase 2 agents/fixes/memory/regressions/jobs, Phase 3 caching/routing/CI status policy, GitHub Actions workflows, and 12-screen React UI are implemented and tested locally. **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, Docker image builds, and GitHub Actions workflow runs are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md` and `CI-CD-ARCHITECTURE.md`.
 
 ## Core Differentiators
 1. **Intelligent large PR review (zero silent skips):** Explicit per-file status ledger (`REVIEWED`, `EXCLUDED` with reason, `FAILED` with reason, `PENDING`), Tree-sitter AST parsing (`Python`, `JS`, `TS`, `TSX` + fallback), import/test-pair/shared-symbol graph, context-aware batching, cross-file analysis, explicit limits, and SQLite WAL resumable checkpoints.
@@ -12,7 +14,8 @@
    - `AI_SUGGESTED_FINDING`
    - `REQUIRES_MANUAL_VERIFICATION`
    Exports JSON, Markdown, GitLab Code Climate, and **OASIS SARIF 2.1.0**.
-4. **Autonomous review intelligence (Phase 2):** five specialized review agents (`security`, `bug_detection`, `architecture`, `performance`, `test_quality`) with a consensus engine that deduplicates findings and resolves conflicting severities; evidence-backed findings with `CONFIRMED` / `LIKELY` / `NEEDS_VALIDATION` / `FALSE_POSITIVE` statuses; bounded root-cause investigations; dry-run AI fix proposals validated in isolated copies and applied only after human approval; repository-scoped, expiring review memory; deterministic regression analysis; bounded parallel orchestration with retries, timeouts, progress, and cancellation; and dashboard panels for agents, evidence, patches, regressions, memory, timeline, tokens, and model cost.
+4. **High-performance model routing and caching (Phase 3):** role-based routing (fast, standard, deep, security) across Ollama, OpenAI-compatible, Anthropic, Gemini, and mock providers; automatic fallback; bounded retries with exponential backoff and jitter; rate-limit/timeout handling; SQLite review-result cache and bounded Tree-sitter parse cache with explicit invalidation; bounded background job workers; and separate CI review status policy.
+5. **Autonomous review intelligence (Phase 2):** five specialized review agents (`security`, `bug_detection`, `architecture`, `performance`, `test_quality`) with a consensus engine that deduplicates findings and resolves conflicting severities; evidence-backed findings with `CONFIRMED` / `LIKELY` / `NEEDS_VALIDATION` / `FALSE_POSITIVE` statuses; bounded root-cause investigations; dry-run AI fix proposals validated in isolated copies and applied only after human approval; repository-scoped, expiring review memory; deterministic regression analysis; bounded parallel orchestration with retries, timeouts, progress, and cancellation; and dashboard panels for agents, evidence, patches, regressions, memory, timeline, tokens, and model cost.
 
 ## Git Platform Adapter Status (Honest Verification Matrix)
 
@@ -71,7 +74,18 @@ pr-sentinel review --provider local --repo-path . --model-provider ollama --form
 pr-sentinel fix apply <run_id> <proposal_id> --repo-path . --approve
 ```
 
-### 5. Run Verification Checks
+### 5. Run Verification Checks (one command + manual commands)
+
+```powershell
+# One command: backend lint, type check, tests with coverage, and web build
+bash scripts/check.sh          # Git Bash / Linux / macOS
+powershell -File scripts/check.ps1   # Windows PowerShell
+
+# Phase 3 benchmark (simulated latency + cache call reduction)
+.venv/Scripts/python.exe benchmarks/phase3_bench.py
+```
+
+#### Manual commands
 ```powershell
 .\.venv\Scripts\ruff.exe check src tests benchmarks
 .\.venv\Scripts\python.exe -m coverage run -m pytest -q
@@ -79,6 +93,25 @@ pr-sentinel fix apply <run_id> <proposal_id> --repo-path . --approve
 # Type check (note: on Windows hosts where AppControl blocks mypy 2.5.0's mypyc DLL, run pure-Python mypy wheel or Linux CI)
 .\.venv\Scripts\mypy.exe
 ```
+
+## Model Routing (Phase 3)
+
+Set `PR_SENTINEL_MODEL_PROVIDER=router` and configure role targets. Each route uses the existing provider endpoints and environment keys. Fallbacks run in order after retries are exhausted; retries apply only to timeout, unavailable, and rate-limit errors.
+
+```dotenv
+PR_SENTINEL_MODEL_PROVIDER=router
+PR_SENTINEL_ROUTER_FAST=mock:mock-deterministic-v1
+PR_SENTINEL_ROUTER_STANDARD=ollama:qwen2.5-coder:7b
+PR_SENTINEL_ROUTER_DEEP=ollama:qwen2.5-coder:14b
+PR_SENTINEL_ROUTER_SECURITY=ollama:qwen2.5-coder:14b
+PR_SENTINEL_ROUTER_FALLBACKS=mock:mock-deterministic-v1
+PR_SENTINEL_ROUTER_RETRY_ATTEMPTS=1
+PR_SENTINEL_ROUTER_BACKOFF_BASE_S=0.5
+PR_SENTINEL_ROUTER_BACKOFF_MAX_S=8.0
+PR_SENTINEL_OFFLINE=true
+```
+
+Role mapping: `security` agent uses the security route; `bug_detection` and `architecture` agents plus fix generation use deep; `performance` and `test_quality` use fast; other prompts use standard. Anthropic (`PR_SENTINEL_ANTHROPIC_API_KEY`) and Gemini (`PR_SENTINEL_GEMINI_API_KEY`) adapters are included and mock-tested; live API calls were not made on this host. See `config.example.yml` for YAML configuration and `CI-CD-ARCHITECTURE.md` for workflow variables and secrets.
 
 ## Model Provider Configuration
 Configure via `.env` (see `.env.example`). The CLI and server load `.env` from the current working directory automatically; real environment variables override `.env` values. Unsafe model endpoint schemes and link-local/metadata addresses are rejected at config load.
@@ -104,8 +137,13 @@ New API routes: `/api/v1/jobs` (create, get state, cancel), `/api/v1/runs/{run_i
 ## Honest Limitations (Read Before Deploying)
 - **Not production-certified:** Local MVP verified via automated tests and deterministic mock fixtures only.
 - **Safe fixes need human approval:** Fix proposals are dry-run artifacts. The engine validates workspace paths, runs only discovered related Python tests in a bounded temporary copy with a scrubbed environment, and never edits the original workspace until an explicit approval is sent to `POST /api/v1/runs/{run_id}/fixes/{proposal_id}/apply` or `pr-sentinel fix apply --approve`. It never pushes or merges pull requests.
+- **CI/CD workflows are not executed on GitHub yet:** `.github/workflows/ci.yml`, `cd.yml`, and `ai-review.yml` are present and validated as YAML by tests, but this host cannot run GitHub Actions. CD deploy jobs skip unless repository variables and webhook secrets are configured; GHCR publishing uses the built-in `GITHUB_TOKEN`.
+- **Model adapters for Anthropic and Gemini are mock-tested:** routing, fallback, retry, backoff, rate-limit handling, token tracking, and cost calculation were tested locally. Real vendor API calls and latency were not benchmarked.
+- **Performance numbers use simulated latency:** see `PHASE3-BENCHMARK-RESULTS.md`. The 2.84x concurrency result uses a fixed 0.12 s provider sleep, and the cache result uses the deterministic mock provider; neither claims real-LLM speed or accuracy.
+- **Result cache is local SQLite:** cache keys include diff hash, provider/model/routing, prompt version, policy, intelligence, scanners, workspace, and review-affecting memory. Cache is skipped for `--resume`, scanners-only runs, partial runs, and when disabled by configuration.
+- **No new language was added:** Python handles the engine, providers, routing, caching, tests, and CI tooling; TypeScript handles the dashboard. A Go/Rust service would add cross-language deployment cost without a measured bottleneck large enough to justify it.
 - **Webhooks validate only:** GitHub/GitLab/Bitbucket webhook routes verify signatures, limit body size, validate JSON objects, and deduplicate deliveries. They do **not** enqueue or start reviews yet; trigger runs with `POST /api/v1/runs`, `POST /api/v1/jobs`, or the CLI.
-- **Background jobs are in-process:** `POST /api/v1/jobs` adds progress and cooperative cancellation between batches/agents. Job state lives in memory and is lost on server restart; `POST /api/v1/runs` remains synchronous for compatibility.
+- **Background jobs are in-process and bounded:** `POST /api/v1/jobs` uses a bounded worker semaphore (`PR_SENTINEL_MAX_CONCURRENT_JOBS`, default 2), progress, and cooperative cancellation between batches/agents. Job state lives in memory and is lost on server restart; `POST /api/v1/runs` remains synchronous for compatibility.
 - **Repository memory is local and bounded:** Memory stores redacted titles, fingerprints, summaries, feedback, and approved-fix evidence per repository with TTL expiration and deletion controls. It does not store full PR content or credentials. Feedback memory needs a stored run.
 - **Server auth default:** Without `PR_SENTINEL_SERVER_API_TOKEN`, protected API routes accept only loopback clients. Set a token before binding a non-loopback host. Webhooks always fail closed without their configured secrets.
 - **Review once per run:** Each invocation stores its own `run_id`; equivalent inputs share a non-unique `idempotency_key` index. Re-running the same diff is supported.

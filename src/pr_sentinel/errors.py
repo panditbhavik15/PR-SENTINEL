@@ -54,6 +54,10 @@ class ProviderRateLimitError(ProviderError):
     code = "PROVIDER_RATE_LIMITED"
     retryable = True
 
+    def __init__(self, message: str, *, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
 
 class ProviderAuthError(ProviderError):
     """Authentication or authorization failure (401/403)."""

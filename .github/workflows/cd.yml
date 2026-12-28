@@ -1,0 +1,186 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag or release version to deploy (defaults to current ref)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-publish:
+    name: Build, tag and publish release artifacts
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Compute release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.image_tag }}
+          REF_NAME: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then TAG="$REF_NAME"; fi
+          if [ -z "$TAG" ]; then TAG="sha-${SOURCE_SHA::7}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "image_ref=ghcr.io/${{ github.repository }}:$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Build Python wheel and source distribution
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web dashboard artifact
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-artifacts-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/
+            web/dist/
+          retention-days: 30
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push container image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.meta.outputs.source_sha }}
+      - name: Create GitHub release (tag builds only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*
+          env:
+            GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  deploy-staging:
+    name: Deploy staging (webhook configured by repository settings)
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Trigger staging deployment
+        if: ${{ vars.ENABLE_STAGING_DEPLOY == 'true' }}
+        env:
+          DEPLOY_WEBHOOK: ${{ secrets.STAGING_DEPLOY_WEBHOOK }}
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          IMAGE_REF: ${{ needs.build-and-publish.outputs.image_ref }}
+        run: |
+          if [ -z "$DEPLOY_WEBHOOK" ] || [ -z "$STAGING_URL" ]; then
+            echo "::error::ENABLE_STAGING_DEPLOY is true, but STAGING_DEPLOY_WEBHOOK or STAGING_URL is missing."
+            exit 1
+          fi
+          echo "Deploying $IMAGE_REF to staging via configured webhook."
+          curl --fail --silent --show-error --max-time 30 -X POST \
+            -H "Content-Type: application/json" \
+            -d "{\"image\":\"${IMAGE_REF}\",\"environment\":\"staging\",\"sha\":\"${GITHUB_SHA}\"}" \
+            "$DEPLOY_WEBHOOK"
+      - name: Staging health check
+        if: ${{ vars.ENABLE_STAGING_DEPLOY == 'true' }}
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if curl --fail --silent --show-error --max-time 15 "$STAGING_URL/api/v1/health"; then
+              echo "Staging health check passed."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Staging health check failed after 6 attempts."
+          exit 1
+      - name: Staging deployment not configured
+        if: ${{ vars.ENABLE_STAGING_DEPLOY != 'true' }}
+        run: echo "No staging platform is configured. Set ENABLE_STAGING_DEPLOY, STAGING_URL and STAGING_DEPLOY_WEBHOOK to enable it. No external deploy ran."
+
+  deploy-production:
+    name: Deploy production (manual approval environment)
+    needs: [build-and-publish, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Trigger production deployment
+        if: ${{ vars.ENABLE_PRODUCTION_DEPLOY == 'true' }}
+        env:
+          DEPLOY_WEBHOOK: ${{ secrets.PRODUCTION_DEPLOY_WEBHOOK }}
+          PRODUCTION_URL: ${{ vars.PRODUCTION_URL }}
+          IMAGE_REF: ${{ needs.build-and-publish.outputs.image_ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -z "$DEPLOY_WEBHOOK" ] || [ -z "$PRODUCTION_URL" ]; then
+            echo "::error::ENABLE_PRODUCTION_DEPLOY is true, but PRODUCTION_DEPLOY_WEBHOOK or PRODUCTION_URL is missing."
+            exit 1
+          fi
+          echo "Deploying $IMAGE_REF (release $REF_NAME) to production via configured webhook."
+          curl --fail --silent --show-error --max-time 30 -X POST \
+            -H "Content-Type: application/json" \
+            -d "{\"image\":\"${IMAGE_REF}\",\"environment\":\"production\",\"sha\":\"${GITHUB_SHA}\"}" \
+            "$DEPLOY_WEBHOOK"
+      - name: Production health check
+        if: ${{ vars.ENABLE_PRODUCTION_DEPLOY == 'true' }}
+        env:
+          PRODUCTION_URL: ${{ vars.PRODUCTION_URL }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if curl --fail --silent --show-error --max-time 15 "$PRODUCTION_URL/api/v1/health"; then
+              echo "Production health check passed."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Production health check failed; roll back to the previous image tag using workflow_dispatch."
+          exit 1
+      - name: Production deployment not configured
+        if: ${{ vars.ENABLE_PRODUCTION_DEPLOY != 'true' }}
+        run: echo "No production platform is configured. Set ENABLE_PRODUCTION_DEPLOY, PRODUCTION_URL and PRODUCTION_DEPLOY_WEBHOOK to enable it. No external deploy ran."

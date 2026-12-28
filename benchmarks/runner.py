@@ -13,9 +13,6 @@ from benchmarks.fixtures import GroundTruthDefect, generate_tiered_diff
 from pr_sentinel.config import LimitsConfig, SentinelConfig
 from pr_sentinel.core.engine import ReviewEngine
 from pr_sentinel.providers.llm.base import ModelProvider
-from pr_sentinel.providers.llm.mock import MockModelProvider
-from pr_sentinel.providers.llm.ollama import OllamaModelProvider
-from pr_sentinel.providers.llm.openai_compat import OpenAICompatibleProvider
 
 
 def _score_against_truth(
@@ -48,15 +45,10 @@ def _score_against_truth(
 
 
 def _make_provider(name: str, model_name: str | None, cfg: SentinelConfig) -> ModelProvider:
-    if name == "mock":
-        return MockModelProvider()
-    if name == "ollama":
-        return OllamaModelProvider(base_url=cfg.ollama_base_url, model_name=model_name or cfg.model_name)
-    return OpenAICompatibleProvider(
-        base_url=cfg.openai_compat_base_url,
-        model_name=model_name or cfg.model_name,
-        api_key=cfg.openai_compat_api_key.get_secret_value(),
-    )
+    from pr_sentinel.providers.llm.factory import build_provider
+
+    return build_provider(cfg, name, model_name)
+
 
 
 def run_benchmark_suite(

@@ -55,3 +55,9 @@ flowchart LR
 ## 5. Rollback Strategy
 - CLI/Action: pin immutable release tag/commit SHA; roll back by reverting workflow pin.
 - Server (P1): blue/green or tagged Docker Compose rollback + backward-compatible DB migrations (expand-contract).
+
+## 6. Phase 3 — Automated CD and AI Review Integration
+
+`.github/workflows/cd.yml` implements tag-driven release packaging (Python wheel/sdist, web dashboard, GHCR image, GitHub release) and optional staging/production deployment through configurable webhooks. `staging` and `production` are GitHub Environments; production should require reviewer approval in repository settings. Deploy jobs skip with a clear message when enable variables are absent, so no credentials or external platform are invented.
+
+`.github/workflows/ai-review.yml` runs PR-SENTINEL from the trusted base revision on `pull_request` events, uses minimal permissions, gives fork PRs no secrets or write access, and publishes a separate `pr-sentinel/ai-review` status and PR comment only for same-repository PRs. See `CI-CD-ARCHITECTURE.md` for the workflow diagram, variable list, quality gate, and rollback steps.
