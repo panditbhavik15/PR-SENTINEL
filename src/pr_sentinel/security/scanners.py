@@ -17,6 +17,7 @@ from pr_sentinel.core.models import (
     FindingCategory,
     ProvenanceLabel,
     ReviewFinding,
+    ScannerStatus,
     Severity,
     VerificationState,
 )
@@ -181,9 +182,9 @@ class GitleaksAdapter:
                     cwe_id="CWE-798",
                 )
             )
-        status: str = "DEGRADED" if malformed else "SCANNED"
+        status: ScannerStatus = "DEGRADED" if malformed else "SCANNED"
         error = f"skipped {malformed} malformed finding entry(ies)" if malformed else ""
-        return ScannerRunResult(self.tool_name, info.version, "SCANNED" if status == "SCANNED" else "DEGRADED", duration, "gitleaks-default", findings, error)
+        return ScannerRunResult(self.tool_name, info.version, status, duration, "gitleaks-default", findings, error)
 
 
 class OsvScannerAdapter:

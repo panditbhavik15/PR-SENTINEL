@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-PROMPT_VERSION = "v1.0"
+PROMPT_VERSION = "v2.0"
+FIX_PROMPT_VERSION = "fix-v1.0"
 
 FINDING_BATCH_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -42,6 +43,8 @@ FINDING_BATCH_SCHEMA: dict[str, Any] = {
                             "error_handling",
                             "api_misuse",
                             "regression",
+                            "architecture",
+                            "test_quality",
                             "cross_file",
                             "maintainability",
                             "security",
@@ -59,6 +62,11 @@ FINDING_BATCH_SCHEMA: dict[str, Any] = {
                     "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
                     "confidence_label": {"type": "string", "enum": ["high", "medium", "low"]},
                     "suggested_remediation": {"type": "string"},
+                    "recommended_fix": {"type": "string"},
+                    "root_cause": {"type": "string"},
+                    "impact": {"type": "string"},
+                    "validation_method": {"type": "string"},
+                    "related_tests": {"type": "array", "items": {"type": "string"}},
                     "cwe_id": {"type": "string"},
                     "requires_manual_verification": {"type": "boolean"},
                 },

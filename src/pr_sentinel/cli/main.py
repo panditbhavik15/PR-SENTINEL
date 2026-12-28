@@ -8,10 +8,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from pr_sentinel.agents.consensus import finding_fingerprint
+from pr_sentinel.agents.fixes import apply_fix_proposal
+from pr_sentinel.agents.memory import record_accepted_fix_memory
 from pr_sentinel.config import SentinelConfig, load_config
 from pr_sentinel.core.engine import ReviewEngine
 from pr_sentinel.core.models import ReviewResult
-from pr_sentinel.errors import ConfigError, SentinelError
+from pr_sentinel.errors import ConfigError, SecurityPolicyError, SentinelError
 from pr_sentinel.exporters.json_export import export_json
 from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
@@ -83,6 +86,12 @@ def _cmd_review(args: argparse.Namespace, cfg: SentinelConfig) -> int:
     model = _select_model(cfg, args.model_provider, args.model)
     if args.offline:
         cfg.offline = True
+    if getattr(args, "no_multi_agent", False):
+        cfg.intelligence.enabled = False
+    if getattr(args, "no_fixes", False):
+        cfg.intelligence.fix_generation_enabled = False
+    if getattr(args, "no_memory", False):
+        cfg.intelligence.memory_enabled = False
     if not args.scanners_only and cfg.offline and model.is_external_egress:
         print(
             f"ERROR: offline mode blocks external model endpoint for {model.provider_id!r}",
@@ -109,6 +118,7 @@ def _cmd_review(args: argparse.Namespace, cfg: SentinelConfig) -> int:
             checkpoint_store=store,
             offline=cfg.offline,
             retention_days=cfg.retention_days,
+            intelligence=cfg.intelligence,
         )
         result = engine.review(
             normalized,
@@ -280,6 +290,98 @@ def _cmd_bench(args: argparse.Namespace, cfg: SentinelConfig) -> int:
     return 0
 
 
+def _cmd_fix_apply(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    if not args.approve:
+        print("Refusing to apply a fix without --approve (explicit human approval).", file=sys.stderr)
+        return 1
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        result = store.get_result(args.run_id)
+        if result is None:
+            print(f"ERROR: run {args.run_id!r} not found", file=sys.stderr)
+            return 1
+        index = next((i for i, p in enumerate(result.fix_proposals) if p.proposal_id == args.proposal_id), None)
+        if index is None:
+            print(f"ERROR: fix proposal {args.proposal_id!r} not found", file=sys.stderr)
+            return 1
+        workspace = Path(args.repo_path).resolve()
+        try:
+            applied = apply_fix_proposal(
+                result.fix_proposals[index],
+                workspace=workspace,
+                approved=True,
+                approved_by=args.approved_by or "human",
+            )
+        except SecurityPolicyError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        proposals = list(result.fix_proposals)
+        proposals[index] = applied
+        updated = result.model_copy(update={"fix_proposals": proposals})
+        store.save_final_result(updated)
+        if cfg.intelligence.memory_enabled:
+            finding = next((f for f in result.findings if f.finding_id == applied.finding_id), None)
+            repo_key = store.get_run_memory_key(args.run_id)
+            if finding is not None and repo_key:
+                record_accepted_fix_memory(
+                    store,
+                    repo_key,
+                    finding_id=finding.finding_id,
+                    file_path=finding.file_path,
+                    title=finding.title,
+                    summary=applied.explanation or finding.suggested_remediation,
+                    fingerprint=finding_fingerprint(finding),
+                    source_run_id=args.run_id,
+                    evidence_snippet=finding.evidence_snippet,
+                    ttl_days=cfg.intelligence.memory_ttl_days,
+                )
+    finally:
+        store.close()
+    print(f"Applied fix {applied.proposal_id} to {applied.file_path} (status={applied.status}).")
+    return 0
+
+
+def _cmd_memory(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        if args.memory_command == "list":
+            entries = store.list_memory(args.repo_key, kind=args.kind or None, limit=args.limit)
+            if args.json:
+                print(json.dumps([e.model_dump(mode="json") for e in entries], indent=2))
+            else:
+                print(f"Memory for {args.repo_key}: {len(entries)} record(s)")
+                for entry in entries:
+                    print(f"  [{entry.kind}] {entry.memory_id} {entry.title} ({entry.summary[:80]})")
+            return 0
+        if args.memory_command == "delete":
+            if not args.yes:
+                print("Refusing to delete memory without --yes confirmation.", file=sys.stderr)
+                return 1
+            if args.memory_id:
+                deleted = 1 if store.delete_memory(args.repo_key, args.memory_id) else 0
+            else:
+                deleted = store.delete_repo_memory(args.repo_key)
+            print(f"Deleted {deleted} memory record(s) for {args.repo_key}.")
+            return 0
+        if args.memory_command == "convention":
+            text = " ".join(args.conventions).strip()
+            if not text or len(text) > 4_000:
+                print("ERROR: conventions must be 1..4000 characters", file=sys.stderr)
+                return 1
+            memory_id = store.record_memory(
+                args.repo_key,
+                "convention",
+                title="Repository conventions",
+                summary=text,
+                ttl_days=cfg.intelligence.memory_ttl_days,
+            )
+            print(f"Saved convention {memory_id} for {args.repo_key}.")
+            return 0
+    finally:
+        store.close()
+    return 1
+
+
 def _cmd_serve(args: argparse.Namespace, cfg: SentinelConfig) -> int:
     import uvicorn
 
@@ -319,6 +421,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rev.add_argument("--publish", action="store_true", help="Explicitly post summary comment to remote provider")
     p_rev.add_argument("--fail-on", choices=("info", "low", "medium", "high", "critical"), default=None)
+    p_rev.add_argument("--no-multi-agent", action="store_true", help="Use single-provider review instead of specialized agents")
+    p_rev.add_argument("--no-fixes", action="store_true", help="Disable safe AI fix proposal generation")
+    p_rev.add_argument("--no-memory", action="store_true", help="Disable repository review memory")
 
     p_st = sub.add_parser("status", help="Show completeness status for a stored run")
     p_st.add_argument("run_id")
@@ -351,6 +456,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--model", default=None)
     p_bench.add_argument("--out", default="benchmarks/runs")
 
+    p_fix = sub.add_parser("fix", help="Review and apply safe fix proposals")
+    fix_sub = p_fix.add_subparsers(dest="fix_command", required=True)
+    p_fix_apply = fix_sub.add_parser("apply", help="Apply a validated fix proposal after explicit human approval")
+    p_fix_apply.add_argument("run_id")
+    p_fix_apply.add_argument("proposal_id")
+    p_fix_apply.add_argument("--repo-path", default=".", help="Workspace directory for the fix")
+    p_fix_apply.add_argument("--approve", action="store_true", help="Explicit human approval to modify workspace files")
+    p_fix_apply.add_argument("--approved-by", default="human")
+
+    p_mem = sub.add_parser("memory", help="Inspect or delete repository-scoped review memory")
+    mem_sub = p_mem.add_subparsers(dest="memory_command", required=True)
+    p_mem_list = mem_sub.add_parser("list", help="List non-expired memory for one repository")
+    p_mem_list.add_argument("repo_key")
+    p_mem_list.add_argument("--kind", default="")
+    p_mem_list.add_argument("--limit", type=int, default=100)
+    p_mem_list.add_argument("--json", action="store_true")
+    p_mem_del = mem_sub.add_parser("delete", help="Delete memory for one repository")
+    p_mem_del.add_argument("repo_key")
+    p_mem_del.add_argument("--memory-id", default="")
+    p_mem_del.add_argument("--yes", action="store_true")
+    p_mem_conv = mem_sub.add_parser("convention", help="Save repository coding conventions")
+    p_mem_conv.add_argument("repo_key")
+    p_mem_conv.add_argument("conventions", nargs="+")
+
     p_srv = sub.add_parser("serve", help="Start local FastAPI server and Web UI")
     p_srv.add_argument("--host", default=None)
     p_srv.add_argument("--port", type=int, default=None)
@@ -377,6 +506,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_doctor(args, cfg)
         if args.command == "bench":
             return _cmd_bench(args, cfg)
+        if args.command == "fix" and args.fix_command == "apply":
+            return _cmd_fix_apply(args, cfg)
+        if args.command == "memory":
+            return _cmd_memory(args, cfg)
         if args.command == "serve":
             return _cmd_serve(args, cfg)
         parser.error(f"unknown command: {args.command}")

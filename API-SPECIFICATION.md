@@ -109,3 +109,20 @@ Base prefix: `/api/v1` (OpenAPI generated automatically by FastAPI in Stage C/P1
 }
 ```
 Never include stack traces, filesystem paths, webhook secrets, or bearer tokens in API error payloads.
+
+## Phase 2 Autonomous Review Endpoints (Implemented)
+
+All routes below require the same bearer-token/loopback auth as other protected routes.
+
+| Method | Path | Behavior |
+|---|---|---|
+| `POST` | `/api/v1/jobs` | Start an asynchronous local review. Returns `202` with `job_id`, `status`, `stage`, `percent`, `detail`, `run_id`, `error`. |
+| `GET` | `/api/v1/jobs/{job_id}` | Return current job state and progress percent. |
+| `POST` | `/api/v1/jobs/{job_id}/cancel` | Request cooperative cancellation. Returns `CANCELLING` or current state. |
+| `GET` | `/api/v1/runs/{run_id}/intelligence` | Return `risk_score`, `severity_distribution`, `agent_runs`, `investigations`, `fix_proposals`, `regression_analysis`, `memory_applied`, and usage/cost metrics. |
+| `POST` | `/api/v1/runs/{run_id}/fixes/{proposal_id}/apply` | Apply a validated fix. Body requires `approved: true`, `approved_by`, and `workspace_path`. Missing approval returns `403 APPROVAL_REQUIRED`. The server re-checks file paths, baseline hash, and allowed status. Never pushes or merges. |
+| `GET` | `/api/v1/memory?repo_key=...&kind=...` | List non-expired, redacted memory for exactly one repository key (`provider:repo_ref`). |
+| `DELETE` | `/api/v1/memory?repo_key=...&memory_id=...` | Delete one memory record inside the repo namespace, or all memory for the repo when `memory_id` is omitted. |
+| `POST` | `/api/v1/memory/conventions` | Store repository coding conventions (`repo_key`, `conventions`, 1..4000 chars). |
+
+Findings now include `agent`, `agents`, `agent_opinions`, `status` (`CONFIRMED|LIKELY|NEEDS_VALIDATION|FALSE_POSITIVE`), `confidence_score`, `root_cause`, `impact`, `validation_method`, `related_tests`, and `consensus_note`. Run results include `risk_score`, `severity_distribution`, `agent_runs` (with timelines), `investigations`, `fix_proposals` (API responses omit full `new_content`), `regression_analysis`, and `memory_applied`. Existing routes and fields remain backward compatible.

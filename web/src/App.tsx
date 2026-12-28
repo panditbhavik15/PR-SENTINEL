@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Brain,
   CheckCircle2,
   Cpu,
   FileCode2,
@@ -12,8 +13,10 @@ import {
   Server,
   ShieldAlert,
   Terminal,
+  Wrench,
 } from 'lucide-react';
 import { api } from './api';
+import { AgentsPanel, FixesPanel } from './IntelligencePanels';
 import type { ProvenanceLabel, ReadyStatus, ReviewResult, RunSummary, SafeConfig, Screen } from './types';
 
 const NAV_ITEMS: { id: Screen; label: string; icon: typeof Home }[] = [
@@ -25,6 +28,8 @@ const NAV_ITEMS: { id: Screen; label: string; icon: typeof Home }[] = [
   { id: 'files', label: 'File Status Ledger', icon: CheckCircle2 },
   { id: 'findings', label: 'Findings', icon: AlertTriangle },
   { id: 'security', label: 'Security Results', icon: ShieldAlert },
+  { id: 'agents', label: 'Agent Intelligence', icon: Brain },
+  { id: 'fixes', label: 'Fixes & Regressions', icon: Wrench },
   { id: 'models', label: 'Model Config', icon: Cpu },
   { id: 'selfhost', label: 'Self-Hosting', icon: Server },
 ];
@@ -138,6 +143,17 @@ export default function App() {
       setNotice(`Recorded '${verdict}' feedback for ${findingId}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Feedback failed');
+    }
+  }
+
+  async function refreshActiveRun() {
+    if (!activeRun) return;
+    try {
+      setActiveRun(await api.getRun(activeRun.run_id));
+      const rl = await api.listRuns();
+      setRuns(rl.runs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to refresh run');
     }
   }
 
@@ -374,6 +390,52 @@ pr-sentinel serve --host 127.0.0.1 --port 8088`}
               </button>
             </Card>
 
+            {activeRun && (
+              <div className="grid gap-3 md:grid-cols-2">
+                <Card title="Risk Score & Agent Summary">
+                  <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                    <div className="rounded border border-slate-800 bg-slate-950 p-3">
+                      <div className="text-[11px] uppercase text-slate-400">Risk Score</div>
+                      <div className="mt-1 font-mono text-xl font-bold text-white">{activeRun.risk_score.toFixed(1)} / 100</div>
+                    </div>
+                    <div className="rounded border border-slate-800 bg-slate-950 p-3">
+                      <div className="text-[11px] uppercase text-slate-400">Agents</div>
+                      <div className="mt-1 font-mono text-xl font-bold text-cyan-200">{activeRun.agent_runs.length}</div>
+                    </div>
+                    <div className="rounded border border-slate-800 bg-slate-950 p-3">
+                      <div className="text-[11px] uppercase text-slate-400">Investigations</div>
+                      <div className="mt-1 font-mono text-xl font-bold text-emerald-200">{activeRun.investigations.length}</div>
+                    </div>
+                    <div className="rounded border border-slate-800 bg-slate-950 p-3">
+                      <div className="text-[11px] uppercase text-slate-400">Fix Proposals</div>
+                      <div className="mt-1 font-mono text-xl font-bold text-amber-200">{activeRun.fix_proposals.length}</div>
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button type="button" onClick={() => setScreen('agents')} className="rounded border border-slate-700 px-2.5 py-1 text-xs text-cyan-300 hover:border-cyan-400">Agent Intelligence</button>
+                    <button type="button" onClick={() => setScreen('fixes')} className="rounded border border-slate-700 px-2.5 py-1 text-xs text-cyan-300 hover:border-cyan-400">Fixes & Regressions</button>
+                  </div>
+                </Card>
+                <Card title="Finding Severity Distribution">
+                  <div className="space-y-1.5 text-xs">
+                    {['critical', 'high', 'medium', 'low', 'info'].map((level) => {
+                      const count = activeRun.severity_distribution[level] ?? 0;
+                      const max = Math.max(1, ...Object.values(activeRun.severity_distribution));
+                      return (
+                        <div key={level} className="flex items-center gap-2">
+                          <span className="w-16 font-mono text-[11px] uppercase text-slate-400">{level}</span>
+                          <div className="h-2 flex-1 rounded bg-slate-800">
+                            <div className={`h-2 rounded ${SEV_STYLE[level]?.split(' ')[0] ?? 'bg-cyan-500'}`} style={{ width: `${(count / max) * 100}%` }} />
+                          </div>
+                          <span className="w-6 text-right font-mono text-slate-300">{count}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Card>
+              </div>
+            )}
+
             <Card title={`Stored Review Runs (${runs.length})`}>
               {runs.length === 0 ? (
                 <p className="text-xs text-slate-400">No review runs recorded yet. Trigger a local review above or run the CLI.</p>
@@ -385,6 +447,7 @@ pr-sentinel serve --host 127.0.0.1 --port 8088`}
                         <th className="py-2">Run ID</th>
                         <th>Repo</th>
                         <th>Status</th>
+                        <th>Risk</th>
                         <th>Model</th>
                         <th>Started</th>
                       </tr>
@@ -407,6 +470,7 @@ pr-sentinel serve --host 127.0.0.1 --port 8088`}
                               {r.status}
                             </span>
                           </td>
+                          <td className="font-mono text-amber-200">{r.risk_score !== undefined ? r.risk_score.toFixed(1) : '—'}</td>
                           <td className="font-mono text-slate-300">{r.model_provider}/{r.model_name}</td>
                           <td className="text-slate-400">{r.started_at.slice(0, 19)}Z</td>
                         </tr>
@@ -556,18 +620,29 @@ pr-sentinel serve --host 127.0.0.1 --port 8088`}
                         <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${PROV_STYLE[f.provenance]}`}>
                           {f.provenance}
                         </span>
+                        <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+                          {f.status}
+                        </span>
                         <span className="font-mono text-slate-400">
                           {f.file_path}:{f.line_start}{f.line_end !== f.line_start ? `-${f.line_end}` : ''}
                         </span>
-                        <span className="text-slate-400">confidence (uncalibrated): {f.confidence_label}</span>
+                        <span className="text-slate-400">confidence: {Math.round(f.confidence_score * 100)}% ({f.confidence_label}, uncalibrated)</span>
+                        {f.agents.length > 0 && <span className="font-mono text-[10px] text-cyan-300">agents: {f.agents.join(', ')}</span>}
                       </div>
                       <h3 className="mt-2 text-sm font-semibold text-white">{f.title}</h3>
                       <p className="mt-1 text-slate-300">{f.description}</p>
-                      <p className="mt-1 text-slate-400"><strong className="text-slate-300">Why it matters:</strong> {f.why_it_matters}</p>
-                      {f.suggested_remediation && (
-                        <p className="mt-1 text-emerald-300"><strong>Suggested fix:</strong> {f.suggested_remediation}</p>
+                      <p className="mt-1 text-slate-400"><strong className="text-slate-300">Root cause:</strong> {f.root_cause || f.description}</p>
+                      <p className="mt-1 text-slate-400"><strong className="text-slate-300">Impact:</strong> {f.impact || f.why_it_matters}</p>
+                      <p className="mt-1 text-slate-400"><strong className="text-slate-300">Validation:</strong> {f.validation_method || 'Inspect cited evidence and run related tests.'}</p>
+                      {f.related_tests.length > 0 && (
+                        <p className="mt-1 text-[11px] text-slate-400"><strong className="text-slate-300">Related tests:</strong> <span className="font-mono text-cyan-300">{f.related_tests.join(', ')}</span></p>
                       )}
-                      <pre className="mt-2 overflow-x-auto rounded border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-cyan-200">
+                      {f.consensus_note && <p className="mt-1 text-[11px] text-amber-300">Consensus: {f.consensus_note}</p>}
+                      {f.suggested_remediation && (
+                        <p className="mt-1 text-emerald-300"><strong>Recommended fix:</strong> {f.suggested_remediation}</p>
+                      )}
+                      <div className="mt-2 text-[11px] uppercase text-slate-500">Evidence</div>
+                      <pre className="mt-1 overflow-x-auto rounded border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-cyan-200">
                         {f.evidence_snippet}
                       </pre>
                       <div className="mt-2 flex flex-wrap gap-1.5">
@@ -634,6 +709,18 @@ pr-sentinel serve --host 127.0.0.1 --port 8088`}
               )}
             </Card>
           </div>
+        )}
+
+        {screen === 'agents' && <AgentsPanel run={activeRun} />}
+
+        {screen === 'fixes' && (
+          <FixesPanel
+            run={activeRun}
+            defaultWorkspace={repoPath || '.'}
+            onNotice={setNotice}
+            onError={setError}
+            onRefresh={refreshActiveRun}
+          />
         )}
 
         {screen === 'models' && (

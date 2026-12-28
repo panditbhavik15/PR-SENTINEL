@@ -91,6 +91,45 @@ class ReviewPolicyConfig(BaseModel):
     max_findings: int = Field(default=200, ge=1, le=5_000)
 
 
+AgentName = Literal["security", "bug_detection", "architecture", "performance", "test_quality"]
+ALL_AGENTS: tuple[AgentName, ...] = (
+    "security",
+    "bug_detection",
+    "architecture",
+    "performance",
+    "test_quality",
+)
+
+
+class ReviewIntelligenceConfig(BaseModel):
+    """Phase 2 autonomous review: agents, investigation, fixes, memory, regressions, costs."""
+
+    enabled: bool = True
+    agents: list[AgentName] = Field(default_factory=lambda: list(ALL_AGENTS))
+    max_parallel_agents: int = Field(default=3, ge=1, le=8)
+    agent_timeout_s: float = Field(default=120.0, gt=1.0, le=1_800.0)
+    investigation_max_depth: int = Field(default=2, ge=0, le=5)
+    investigation_max_findings: int = Field(default=15, ge=0, le=100)
+    investigation_token_budget: int = Field(default=4_000, ge=256, le=50_000)
+    fix_generation_enabled: bool = True
+    fix_max_proposals: int = Field(default=5, ge=0, le=25)
+    fix_test_timeout_s: float = Field(default=60.0, gt=1.0, le=600.0)
+    fix_isolated_copy_max_bytes: int = Field(default=25_000_000, ge=100_000, le=250_000_000)
+    memory_enabled: bool = True
+    memory_ttl_days: int = Field(default=90, ge=1, le=3_650)
+    input_cost_per_1k_usd: float = Field(default=0.0, ge=0.0, le=1_000.0)
+    output_cost_per_1k_usd: float = Field(default=0.0, ge=0.0, le=1_000.0)
+
+    @field_validator("agents")
+    @classmethod
+    def _unique_agents(cls, value: list[AgentName]) -> list[AgentName]:
+        seen: list[AgentName] = []
+        for agent in value:
+            if agent not in seen:
+                seen.append(agent)
+        return seen
+
+
 class SentinelConfig(BaseModel):
     """Top-level validated PR Sentinel configuration."""
 
@@ -133,6 +172,7 @@ class SentinelConfig(BaseModel):
 
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
+    intelligence: ReviewIntelligenceConfig = Field(default_factory=ReviewIntelligenceConfig)
 
     @field_validator("model_name")
     @classmethod
@@ -189,6 +229,7 @@ class SentinelConfig(BaseModel):
             "server_api_token_set": bool(self.server_api_token.get_secret_value()),
             "limits": self.limits.model_dump(),
             "policy": self.policy.model_dump(),
+            "intelligence": self.intelligence.model_dump(),
         }
 
 
@@ -314,6 +355,40 @@ def load_config(config_file: Path | None = None, env: dict[str, str] | None = No
             limits_data[field_name] = source_env[env_name].strip()
     if limits_data:
         data["limits"] = limits_data
+
+    intel_data: dict[str, object] = {}
+    existing_intel = data.get("intelligence")
+    if isinstance(existing_intel, dict):
+        intel_data.update(existing_intel)
+    for env_name in ("PR_SENTINEL_MULTI_AGENT", "PR_SENTINEL_FIX_GENERATION", "PR_SENTINEL_MEMORY_ENABLED"):
+        if env_name in source_env and source_env[env_name].strip():
+            field = {
+                "PR_SENTINEL_MULTI_AGENT": "enabled",
+                "PR_SENTINEL_FIX_GENERATION": "fix_generation_enabled",
+                "PR_SENTINEL_MEMORY_ENABLED": "memory_enabled",
+            }[env_name]
+            intel_data[field] = _parse_bool(source_env[env_name], env_name)
+    intel_limit_env_map = {
+        "PR_SENTINEL_MAX_PARALLEL_AGENTS": "max_parallel_agents",
+        "PR_SENTINEL_AGENT_TIMEOUT_S": "agent_timeout_s",
+        "PR_SENTINEL_INVESTIGATION_MAX_DEPTH": "investigation_max_depth",
+        "PR_SENTINEL_INVESTIGATION_MAX_FINDINGS": "investigation_max_findings",
+        "PR_SENTINEL_INVESTIGATION_TOKEN_BUDGET": "investigation_token_budget",
+        "PR_SENTINEL_FIX_MAX_PROPOSALS": "fix_max_proposals",
+        "PR_SENTINEL_FIX_TEST_TIMEOUT_S": "fix_test_timeout_s",
+        "PR_SENTINEL_MEMORY_TTL_DAYS": "memory_ttl_days",
+        "PR_SENTINEL_INPUT_COST_PER_1K_USD": "input_cost_per_1k_usd",
+        "PR_SENTINEL_OUTPUT_COST_PER_1K_USD": "output_cost_per_1k_usd",
+    }
+    for env_name, field in intel_limit_env_map.items():
+        if env_name in source_env and source_env[env_name].strip():
+            intel_data[field] = source_env[env_name].strip()
+    if "PR_SENTINEL_REVIEW_AGENTS" in source_env and source_env["PR_SENTINEL_REVIEW_AGENTS"].strip():
+        intel_data["agents"] = [
+            a.strip() for a in source_env["PR_SENTINEL_REVIEW_AGENTS"].split(",") if a.strip()
+        ]
+    if intel_data:
+        data["intelligence"] = intel_data
 
     try:
         return SentinelConfig.model_validate(data)

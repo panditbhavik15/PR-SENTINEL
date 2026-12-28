@@ -1,4 +1,12 @@
-import type { ReadyStatus, ReviewResult, RunSummary, SafeConfig } from './types';
+import type {
+  FixProposal,
+  JobSnapshot,
+  ReadyStatus,
+  ReviewMemoryEntry,
+  ReviewResult,
+  RunSummary,
+  SafeConfig,
+} from './types';
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -31,10 +39,43 @@ export const api = {
     model_provider?: string;
     scanners_only?: boolean;
   }) => fetchJson<ReviewResult>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
+  createJob: (body: {
+    patch_path?: string;
+    local_repo_path?: string;
+    base_ref?: string;
+    head_ref?: string;
+    model_provider?: string;
+    scanners_only?: boolean;
+  }) => fetchJson<JobSnapshot>('/api/v1/jobs', { method: 'POST', body: JSON.stringify(body) }),
+  getJob: (jobId: string) => fetchJson<JobSnapshot>(`/api/v1/jobs/${encodeURIComponent(jobId)}`),
+  cancelJob: (jobId: string) =>
+    fetchJson<JobSnapshot>(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
   sendFeedback: (runId: string, findingId: string, verdict: string, note = '') =>
     fetchJson(`/api/v1/findings/${encodeURIComponent(findingId)}/feedback?run_id=${encodeURIComponent(runId)}`, {
       method: 'POST',
       body: JSON.stringify({ verdict, note }),
+    }),
+  applyFix: (runId: string, proposalId: string, workspacePath: string, approvedBy = 'human') =>
+    fetchJson<{ proposal: FixProposal }>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/fixes/${encodeURIComponent(proposalId)}/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approved: true, approved_by: approvedBy, workspace_path: workspacePath }),
+      }
+    ),
+  listMemory: (repoKey: string, kind = '') =>
+    fetchJson<{ repo_key: string; count: number; entries: ReviewMemoryEntry[] }>(
+      `/api/v1/memory?repo_key=${encodeURIComponent(repoKey)}&kind=${encodeURIComponent(kind)}`
+    ),
+  deleteMemory: (repoKey: string, memoryId = '') =>
+    fetchJson<{ deleted: number }>(
+      `/api/v1/memory?repo_key=${encodeURIComponent(repoKey)}&memory_id=${encodeURIComponent(memoryId)}`,
+      { method: 'DELETE' }
+    ),
+  saveConvention: (repoKey: string, conventions: string) =>
+    fetchJson<{ memory_id: string }>('/api/v1/memory/conventions', {
+      method: 'POST',
+      body: JSON.stringify({ repo_key: repoKey, conventions }),
     }),
   exportUrl: (runId: string, format: 'markdown' | 'json' | 'sarif' | 'codeclimate') =>
     `/api/v1/runs/${encodeURIComponent(runId)}/export?format=${format}`,

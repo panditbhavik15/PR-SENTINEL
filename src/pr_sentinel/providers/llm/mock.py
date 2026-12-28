@@ -100,7 +100,7 @@ class MockModelProvider:
         json_schema: dict[str, Any],
         timeout_s: float,
     ) -> StructuredModelResponse:
-        del system_prompt, json_schema, timeout_s
+        del timeout_s
         t0 = time.monotonic()
         self.calls += 1
 
@@ -113,13 +113,16 @@ class MockModelProvider:
         if self.return_malformed:
             raise ModelOutputError("mock returned invalid JSON")
 
-        findings: list[dict[str, Any]] = []
-        if self.canned_findings is not None:
-            findings = list(self.canned_findings)
+        if json_schema.get("title") == "PR Sentinel Fix Proposal Batch" or "FIX GENERATION" in system_prompt:
+            parsed: dict[str, Any] = {"fixes": self._mock_fix(user_payload)}
         else:
-            findings = self._scan_payload(user_payload)
-
-        parsed = {"findings": findings}
+            role_match = re.search(r"AGENT ROLE:\s*([a-z_]+)", system_prompt)
+            role = role_match.group(1) if role_match else None
+            if self.canned_findings is not None:
+                findings = list(self.canned_findings)
+            else:
+                findings = self._scan_payload(user_payload, role=role)
+            parsed = {"findings": findings}
         raw = json.dumps(parsed)
         elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
         return StructuredModelResponse(
@@ -131,8 +134,39 @@ class MockModelProvider:
             tokens_estimated=True,
         )
 
-    def _scan_payload(self, user_payload: str) -> list[dict[str, Any]]:
+    _ROLE_CATEGORIES: dict[str, set[str]] = {
+        "security": {"security", "secret", "dependency"},
+        "bug_detection": {"runtime_bug", "logic_error", "type_null", "race_condition", "error_handling"},
+        "architecture": {"architecture", "api_misuse", "regression", "cross_file"},
+        "performance": {"performance", "resource_memory"},
+        "test_quality": {"test_quality", "maintainability", "regression"},
+    }
+
+    @staticmethod
+    def _mock_fix(user_payload: str) -> list[dict[str, Any]]:
+        """Small deterministic fix for the mock provider: normalize None comparisons only."""
+        id_match = re.search(r"^FINDING_ID:\s*(\S+)", user_payload, re.MULTILINE)
+        path_match = re.search(r"^FILE_PATH:\s*(\S+)", user_payload, re.MULTILINE)
+        code_match = re.search(r"<untrusted_code>\n(.*?)</untrusted_code>", user_payload, re.DOTALL)
+        if not id_match or not path_match or not code_match:
+            return []
+        original = code_match.group(1)
+        fixed = re.sub(r"(==)\s*None\b", "is None", original)
+        fixed = re.sub(r"(!=)\s*None\b", "is not None", fixed)
+        if fixed == original:
+            return []
+        return [
+            {
+                "finding_id": id_match.group(1),
+                "file_path": path_match.group(1),
+                "new_content": fixed,
+                "explanation": "[mock-deterministic] Use identity comparison for None.",
+            }
+        ]
+
+    def _scan_payload(self, user_payload: str, *, role: str | None = None) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
+        allowed_categories = self._ROLE_CATEGORIES.get(role) if role else None
         current_file = ""
         current_line = 0
         hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -140,7 +174,10 @@ class MockModelProvider:
         seen_keys: set[tuple[str, int, str]] = set()
 
         # Detect cross-file digest mode (simple deterministic check for renamed/removed params).
-        if '"contract_digests"' in user_payload or "CROSS-FILE DIGESTS:" in user_payload:
+        if (
+            (allowed_categories is None or "architecture" in allowed_categories)
+            and ('"contract_digests"' in user_payload or "CROSS-FILE DIGESTS:" in user_payload)
+        ):
             lines = user_payload.splitlines()
             if "require_role" in user_payload and "verify_user(" in user_payload:
                 digest_files = re.findall(r'"file_path"\s*:\s*"([^"]+)"', user_payload)
@@ -184,6 +221,8 @@ class MockModelProvider:
             if line.startswith("+") and not line.startswith("+++") and current_file:
                 code = line[1:]
                 for cat, title, sev, cwe, pattern, fix in _MOCK_RULES:
+                    if allowed_categories is not None and cat not in allowed_categories:
+                        continue
                     if pattern.search(code):
                         key = (current_file, max(1, current_line), title)
                         if key in seen_keys:

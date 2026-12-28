@@ -6,7 +6,9 @@ import hmac
 import ipaddress
 import json
 import logging
+import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +20,17 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from pr_sentinel import __version__
+from pr_sentinel.agents.consensus import finding_fingerprint
+from pr_sentinel.agents.fixes import apply_fix_proposal
+from pr_sentinel.agents.memory import (
+    record_accepted_fix_memory,
+    record_feedback_memory,
+)
 from pr_sentinel.config import SentinelConfig, load_config
 from pr_sentinel.core.engine import ReviewEngine
+from pr_sentinel.core.models import FixProposal, ReviewResult
 from pr_sentinel.core.redaction import redact_secrets
-from pr_sentinel.errors import SentinelError
+from pr_sentinel.errors import SecurityPolicyError, SentinelError
 from pr_sentinel.exporters.json_export import export_json
 from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
@@ -35,6 +44,7 @@ from pr_sentinel.providers.llm.mock import MockModelProvider
 from pr_sentinel.providers.llm.ollama import OllamaModelProvider
 from pr_sentinel.providers.llm.openai_compat import OpenAICompatibleProvider
 from pr_sentinel.security.scanners import GitleaksAdapter, OpengrepAdapter, OsvScannerAdapter
+from pr_sentinel.server.jobs import JobRegistry
 from pr_sentinel.storage.sqlite_store import SQLiteCheckpointStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -91,6 +101,26 @@ class FeedbackRequest(BaseModel):
     note: str = ""
 
 
+class FixApplyRequest(BaseModel):
+    approved: bool = False
+    approved_by: str = "human"
+    workspace_path: str = ""
+
+
+class ConventionRequest(BaseModel):
+    repo_key: str
+    conventions: str
+
+
+def _result_payload(result: ReviewResult) -> dict[str, Any]:
+    """Serialize a result without resending full replacement file content."""
+    data = result.model_dump(mode="json")
+    for proposal in data.get("fix_proposals", []):
+        if isinstance(proposal, dict):
+            proposal.pop("new_content", None)
+    return data
+
+
 def _build_model_provider(config: SentinelConfig, override: str | None = None) -> ModelProvider:
     name = override or config.model_provider
     if name == "mock":
@@ -123,13 +153,20 @@ def _error(status: int, code: str, message: str, *, retryable: bool = False) -> 
     )
 
 
-def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStore | None = None) -> FastAPI:
+def create_app(
+    config: SentinelConfig | None = None,
+    store: SQLiteCheckpointStore | None = None,
+    provider_factory: Callable[[SentinelConfig, str | None], ModelProvider] | None = None,
+) -> FastAPI:
     cfg = config or load_config()
     db = store or SQLiteCheckpointStore(cfg.db_path)
+    build_provider = provider_factory or _build_model_provider
+    jobs = JobRegistry()
 
     app = FastAPI(title="PR Sentinel", version=__version__, docs_url="/api/docs")
     app.state.config = cfg
     app.state.store = db
+    app.state.jobs = jobs
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -177,7 +214,7 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
     @app.get("/api/v1/ready")
     def ready() -> dict[str, Any]:
         scanners = [GitleaksAdapter().detect(), OsvScannerAdapter().detect(), OpengrepAdapter().detect()]
-        model = _build_model_provider(cfg)
+        model = build_provider(cfg, None)
         if cfg.offline and model.is_external_egress:
             model_health: dict[str, Any] = {
                 "available": False,
@@ -198,6 +235,7 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
                 {"name": "gitlab", "status": "MOCK-TESTED"},
                 {"name": "bitbucket", "status": "MOCK-TESTED"},
             ],
+            "intelligence": cfg.intelligence.model_dump(),
         }
 
     @app.get("/api/v1/config", dependencies=[Depends(require_api_auth)])
@@ -214,11 +252,11 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
         secret = cfg.github_webhook_secret.get_secret_value()
         if not verify_github_webhook_signature(body, x_hub_signature_256, secret):
             return _error(401, "INVALID_SIGNATURE", "missing or invalid GitHub webhook signature")
-        if x_github_delivery and not db.record_webhook_delivery(x_github_delivery, "github"):
-            return JSONResponse(status_code=200, content={"accepted": False, "duplicate": True})
         payload = _decode_json_object(body)
         if payload is None:
             return _error(400, "INVALID_PAYLOAD", "GitHub webhook payload must be a JSON object")
+        if x_github_delivery and not db.record_webhook_delivery(x_github_delivery, "github"):
+            return JSONResponse(status_code=200, content={"accepted": False, "duplicate": True})
         return JSONResponse(
             status_code=202,
             content={"accepted": True, "provider": "github", "action": payload.get("action", "unknown")},
@@ -233,6 +271,10 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
         secret = cfg.gitlab_webhook_token.get_secret_value()
         if not verify_gitlab_webhook_token(x_gitlab_token, secret):
             return _error(401, "INVALID_SIGNATURE", "missing or invalid GitLab webhook token")
+        body = await _read_limited_body(request, MAX_WEBHOOK_BYTES)
+        payload = _decode_json_object(body)
+        if payload is None:
+            return _error(400, "INVALID_PAYLOAD", "GitLab webhook payload must be a JSON object")
         if x_gitlab_event_uuid and not db.record_webhook_delivery(x_gitlab_event_uuid, "gitlab"):
             return JSONResponse(status_code=200, content={"accepted": False, "duplicate": True})
         return JSONResponse(status_code=202, content={"accepted": True, "provider": "gitlab"})
@@ -254,24 +296,28 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
             return JSONResponse(status_code=200, content={"accepted": False, "duplicate": True})
         return JSONResponse(status_code=202, content={"accepted": True, "provider": "bitbucket"})
 
+    def _prepare_run(req: TriggerLocalRunRequest) -> tuple[ReviewTarget, Path | None] | JSONResponse:
+        if req.patch_path:
+            return ReviewTarget(repo_ref=Path(req.patch_path).stem, patch_file=Path(req.patch_path)), None
+        repo_path = Path(req.local_repo_path or ".").resolve()
+        if not repo_path.is_dir():
+            return _error(400, "INVALID_REQUEST", "local_repo_path is not an existing directory")
+        target = ReviewTarget(
+            repo_ref=repo_path.name,
+            local_path=repo_path,
+            base_ref=req.base_ref,
+            head_ref=req.head_ref,
+        )
+        return target, repo_path
+
     @app.post("/api/v1/runs", dependencies=[Depends(require_api_auth)], status_code=201)
     def trigger_local_run(req: TriggerLocalRunRequest) -> Any:
         adapter = LocalGitAdapter()
-        provider = _build_model_provider(cfg, req.model_provider)
-        if req.patch_path:
-            target = ReviewTarget(repo_ref=Path(req.patch_path).stem, patch_file=Path(req.patch_path))
-            workspace = None
-        else:
-            repo_path = Path(req.local_repo_path or ".").resolve()
-            if not repo_path.is_dir():
-                return _error(400, "INVALID_REQUEST", "local_repo_path is not an existing directory")
-            target = ReviewTarget(
-                repo_ref=repo_path.name,
-                local_path=repo_path,
-                base_ref=req.base_ref,
-                head_ref=req.head_ref,
-            )
-            workspace = repo_path
+        provider = build_provider(cfg, req.model_provider)
+        prepared = _prepare_run(req)
+        if isinstance(prepared, JSONResponse):
+            return prepared
+        target, workspace = prepared
         try:
             diff = adapter.fetch_diff(target)
             engine = ReviewEngine(
@@ -281,14 +327,80 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
                 checkpoint_store=db,
                 offline=cfg.offline,
                 retention_days=cfg.retention_days,
+                intelligence=cfg.intelligence,
             )
             result = engine.review(diff, workspace=workspace, scanners_only=req.scanners_only)
-            return result.model_dump(mode="json")
+            return _result_payload(result)
         except SentinelError as exc:
             return _error(400, exc.code, redact_secrets(str(exc))[:300], retryable=exc.retryable)
         except Exception:
             logger.exception("review run failed unexpectedly")
             return _error(500, "INTERNAL_ERROR", "review run failed due to an internal error")
+
+    def _run_job(
+        job_id: str,
+        req: TriggerLocalRunRequest,
+        provider: ModelProvider,
+        target: ReviewTarget,
+        workspace: Path | None,
+        cancel_token: Any,
+    ) -> None:
+        try:
+            diff = LocalGitAdapter().fetch_diff(target)
+            engine = ReviewEngine(
+                model_provider=provider,
+                limits=cfg.limits,
+                policy=cfg.policy,
+                checkpoint_store=db,
+                offline=cfg.offline,
+                retention_days=cfg.retention_days,
+                intelligence=cfg.intelligence,
+                cancel_token=cancel_token,
+                progress_callback=lambda event: jobs.update_progress(job_id, event),
+            )
+            result = engine.review(diff, workspace=workspace, scanners_only=req.scanners_only)
+            jobs.set_status(
+                job_id,
+                result.status,
+                detail=f"run {result.run_id} finished",
+                run_id=result.run_id,
+            )
+        except SentinelError as exc:
+            jobs.set_status(job_id, "FAILED", detail="review failed", error=redact_secrets(str(exc))[:300])
+        except Exception:
+            logger.exception("async review job failed unexpectedly")
+            jobs.set_status(job_id, "FAILED", detail="review failed", error="internal error")
+
+    @app.post("/api/v1/jobs", dependencies=[Depends(require_api_auth)], status_code=202)
+    def create_job(req: TriggerLocalRunRequest) -> Any:
+        provider = build_provider(cfg, req.model_provider)
+        prepared = _prepare_run(req)
+        if isinstance(prepared, JSONResponse):
+            return prepared
+        target, workspace = prepared
+        job = jobs.create()
+        thread = threading.Thread(
+            target=_run_job,
+            args=(job.job_id, req, provider, target, workspace, job.cancel_token),
+            daemon=True,
+            name=f"pr-sentinel-{job.job_id}",
+        )
+        thread.start()
+        return JSONResponse(status_code=202, content=jobs.snapshot(job.job_id))
+
+    @app.get("/api/v1/jobs/{job_id}", dependencies=[Depends(require_api_auth)])
+    def get_job(job_id: str) -> Any:
+        snapshot = jobs.snapshot(job_id)
+        if snapshot is None:
+            return _error(404, "NOT_FOUND", f"unknown job_id {job_id!r}")
+        return snapshot
+
+    @app.post("/api/v1/jobs/{job_id}/cancel", dependencies=[Depends(require_api_auth)])
+    def cancel_job(job_id: str) -> Any:
+        snapshot = jobs.cancel(job_id)
+        if snapshot is None:
+            return _error(404, "NOT_FOUND", f"unknown job_id {job_id!r}")
+        return snapshot
 
     @app.get("/api/v1/runs", dependencies=[Depends(require_api_auth)])
     def list_runs(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
@@ -299,7 +411,25 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
         result = db.get_result(run_id)
         if result is None:
             return _error(404, "NOT_FOUND", f"unknown run_id {run_id!r}")
-        return result.model_dump(mode="json")
+        return _result_payload(result)
+
+    @app.get("/api/v1/runs/{run_id}/intelligence", dependencies=[Depends(require_api_auth)])
+    def get_run_intelligence(run_id: str) -> Any:
+        result = db.get_result(run_id)
+        if result is None:
+            return _error(404, "NOT_FOUND", f"unknown run_id {run_id!r}")
+        data = _result_payload(result)
+        return {
+            "run_id": run_id,
+            "risk_score": result.risk_score,
+            "severity_distribution": result.severity_distribution,
+            "agent_runs": data["agent_runs"],
+            "investigations": data["investigations"],
+            "fix_proposals": data["fix_proposals"],
+            "regression_analysis": data["regression_analysis"],
+            "memory_applied": result.memory_applied,
+            "metrics": data["metrics"],
+        }
 
     @app.get("/api/v1/runs/{run_id}/files", dependencies=[Depends(require_api_auth)])
     def get_run_files(run_id: str, status: str = Query(default="")) -> Any:
@@ -354,7 +484,115 @@ def create_app(config: SentinelConfig | None = None, store: SQLiteCheckpointStor
         if not db.run_has_finding(run_id, finding_id):
             return _error(404, "NOT_FOUND", f"finding {finding_id!r} is not part of run {run_id!r}")
         fid = db.record_feedback(run_id, finding_id, req.verdict, req.note)
+        if cfg.intelligence.memory_enabled:
+            try:
+                record_feedback_memory(
+                    db,
+                    run_id,
+                    finding_id,
+                    req.verdict,
+                    req.note,
+                    ttl_days=cfg.intelligence.memory_ttl_days,
+                )
+            except Exception:
+                logger.warning("failed to record feedback memory")
         return {"feedback_id": fid, "finding_id": finding_id, "verdict": req.verdict}
+
+    @app.post("/api/v1/runs/{run_id}/fixes/{proposal_id}/apply", dependencies=[Depends(require_api_auth)])
+    def apply_fix(run_id: str, proposal_id: str, req: FixApplyRequest) -> Any:
+        if not req.approved:
+            return _error(403, "APPROVAL_REQUIRED", "fix application requires explicit human approval")
+        result = db.get_result(run_id)
+        if result is None:
+            return _error(404, "NOT_FOUND", f"unknown run_id {run_id!r}")
+        index = next(
+            (i for i, p in enumerate(result.fix_proposals) if p.proposal_id == proposal_id),
+            None,
+        )
+        if index is None:
+            return _error(404, "NOT_FOUND", f"unknown fix proposal {proposal_id!r}")
+        if not req.workspace_path.strip():
+            return _error(400, "INVALID_REQUEST", "workspace_path is required to apply a fix")
+        workspace = Path(req.workspace_path).resolve()
+        if not workspace.is_dir():
+            return _error(400, "INVALID_REQUEST", "workspace_path is not an existing directory")
+        try:
+            applied: FixProposal = apply_fix_proposal(
+                result.fix_proposals[index],
+                workspace=workspace,
+                approved=True,
+                approved_by=req.approved_by or "human",
+            )
+        except SecurityPolicyError as exc:
+            return _error(400, "SECURITY_POLICY", redact_secrets(str(exc))[:300])
+        proposals = list(result.fix_proposals)
+        proposals[index] = applied
+        updated = result.model_copy(update={"fix_proposals": proposals})
+        db.save_final_result(updated)
+        if cfg.intelligence.memory_enabled:
+            finding = next((f for f in result.findings if f.finding_id == applied.finding_id), None)
+            repo_key = db.get_run_memory_key(run_id)
+            if finding is not None and repo_key:
+                try:
+                    record_accepted_fix_memory(
+                        db,
+                        repo_key,
+                        finding_id=finding.finding_id,
+                        file_path=finding.file_path,
+                        title=finding.title,
+                        summary=applied.explanation or finding.suggested_remediation,
+                        fingerprint=finding_fingerprint(finding),
+                        source_run_id=run_id,
+                        evidence_snippet=finding.evidence_snippet,
+                        ttl_days=cfg.intelligence.memory_ttl_days,
+                    )
+                except Exception:
+                    logger.warning("failed to record accepted fix memory")
+        return {"proposal": _result_payload(updated)["fix_proposals"][index]}
+
+    @app.get("/api/v1/memory", dependencies=[Depends(require_api_auth)])
+    def list_memory(
+        repo_key: str = Query(default=""),
+        kind: str = Query(default=""),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> Any:
+        key = repo_key.strip()
+        if not key:
+            return _error(400, "INVALID_REQUEST", "repo_key query parameter is required")
+        entries = db.list_memory(key, kind=kind.strip() or None, limit=limit)
+        return {"repo_key": key, "count": len(entries), "entries": [e.model_dump(mode="json") for e in entries]}
+
+    @app.delete("/api/v1/memory", dependencies=[Depends(require_api_auth)])
+    def delete_memory(
+        repo_key: str = Query(default=""),
+        memory_id: str = Query(default=""),
+    ) -> Any:
+        key = repo_key.strip()
+        if not key:
+            return _error(400, "INVALID_REQUEST", "repo_key query parameter is required")
+        if memory_id:
+            if not db.delete_memory(key, memory_id):
+                return _error(404, "NOT_FOUND", f"unknown memory_id {memory_id!r} for this repository")
+            return {"deleted": 1, "memory_id": memory_id, "repo_key": key}
+        count = db.delete_repo_memory(key)
+        return {"deleted": count, "repo_key": key}
+
+    @app.post("/api/v1/memory/conventions", dependencies=[Depends(require_api_auth)])
+    def save_convention(req: ConventionRequest) -> Any:
+        key = req.repo_key.strip()
+        text = req.conventions.strip()
+        if not key:
+            return _error(400, "INVALID_REQUEST", "repo_key is required")
+        if not text or len(text) > 4_000:
+            return _error(400, "INVALID_REQUEST", "conventions must be 1..4000 characters")
+        memory_id = db.record_memory(
+            key,
+            "convention",
+            title="Repository conventions",
+            summary=text,
+            ttl_days=cfg.intelligence.memory_ttl_days,
+        )
+        return {"memory_id": memory_id, "repo_key": key}
 
     @app.delete("/api/v1/runs/{run_id}", dependencies=[Depends(require_api_auth)])
     def delete_run(run_id: str) -> Any:

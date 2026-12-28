@@ -170,12 +170,17 @@ class BitbucketAdapter:
                             lines_deleted=deleted,
                         )
                     )
-                if len(entries) >= BITBUCKET_CLOUD_FILE_CAP or total_lines >= BITBUCKET_CLOUD_LINE_CAP:
+                next_url = self._validated_next_url(doc.get("next"))
+                if (
+                    len(entries) > BITBUCKET_CLOUD_FILE_CAP
+                    or (next_url is not None and len(entries) >= BITBUCKET_CLOUD_FILE_CAP)
+                    or total_lines >= BITBUCKET_CLOUD_LINE_CAP
+                ):
                     raise ProviderLimitError(
                         f"Bitbucket Cloud cap hit (files={len(entries)}/{BITBUCKET_CLOUD_FILE_CAP}, "
                         f"lines={total_lines}/{BITBUCKET_CLOUD_LINE_CAP}); use git clone fallback"
                     )
-                url = self._validated_next_url(doc.get("next"))
+                url = next_url
         return entries
 
     def fetch_diff(self, target: ReviewTarget) -> NormalizedDiff:

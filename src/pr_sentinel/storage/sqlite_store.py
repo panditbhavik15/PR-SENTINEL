@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,12 @@ from pr_sentinel.core.models import (
     FileStatusEntry,
     RejectedFinding,
     ReviewFinding,
+    ReviewMemoryEntry,
     ReviewResult,
     ScannerExecutionRecord,
     utc_now_iso,
 )
+from pr_sentinel.core.redaction import redact_secrets, redact_value
 from pr_sentinel.storage.migrations import apply_migrations
 
 
@@ -226,7 +229,7 @@ class SQLiteCheckpointStore:
                 self._conn.execute(
                     """
                     UPDATE review_runs
-                    SET status=?, partial=?, result_json=?, finished_at=?
+                    SET status=?, partial=?, result_json=?, finished_at=?, risk_score=?
                     WHERE run_id=?
                     """,
                     (
@@ -234,6 +237,7 @@ class SQLiteCheckpointStore:
                         1 if result.partial else 0,
                         result.model_dump_json(),
                         result.finished_at or utc_now_iso(),
+                        result.risk_score,
                         result.run_id,
                     ),
                 )
@@ -267,7 +271,7 @@ class SQLiteCheckpointStore:
             rows = self._conn.execute(
                 """
                 SELECT run_id, provider, repo_ref, pr_number, head_sha, status, partial,
-                       model_provider, model_name, started_at, finished_at
+                       model_provider, model_name, started_at, finished_at, risk_score
                 FROM review_runs
                 ORDER BY started_at DESC
                 LIMIT ?
@@ -332,3 +336,142 @@ class SQLiteCheckpointStore:
                 "SELECT rejection_json FROM rejected_findings WHERE run_id=?", (run_id,)
             ).fetchall()
         return [RejectedFinding.model_validate_json(str(r["rejection_json"])) for r in rows]
+
+    def get_run_memory_key(self, run_id: str) -> str | None:
+        """Return the repository-scoped memory key for a stored run."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT provider, repo_ref FROM review_runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return f"{row['provider']}:{row['repo_ref']}"
+
+    def _purge_expired_memory_locked(self) -> None:
+        self._conn.execute(
+            "DELETE FROM review_memory WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (utc_now_iso(),),
+        )
+
+    def record_memory(
+        self,
+        repo_key: str,
+        kind: str,
+        *,
+        fingerprint: str = "",
+        file_path: str | None = None,
+        category: str | None = None,
+        title: str = "",
+        summary: str = "",
+        payload: dict[str, Any] | None = None,
+        source_run_id: str | None = None,
+        ttl_days: int = 90,
+    ) -> str:
+        """Store one redacted, repository-scoped memory record with an expiration time."""
+        memory_id = "mem-" + uuid.uuid4().hex[:16]
+        created = utc_now_iso()
+        expires = (datetime.now(UTC) + timedelta(days=max(1, ttl_days))).isoformat()
+        safe_payload = redact_value(payload or {})
+        payload_text = json.dumps(safe_payload, sort_keys=True)[:4_000]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO review_memory (
+                    memory_id, repo_key, kind, fingerprint, file_path, category,
+                    title, summary, payload_json, source_run_id, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    memory_id,
+                    repo_key[:300],
+                    kind,
+                    fingerprint[:200],
+                    (redact_secrets(file_path)[:300] if file_path else None),
+                    (category[:80] if category else None),
+                    redact_secrets(title)[:200],
+                    redact_secrets(summary)[:1_000],
+                    payload_text,
+                    source_run_id,
+                    created,
+                    expires,
+                ),
+            )
+            self._conn.commit()
+        return memory_id
+
+    def list_memory(
+        self, repo_key: str, *, kind: str | None = None, limit: int = 100
+    ) -> list[ReviewMemoryEntry]:
+        """List non-expired memory for exactly one repository."""
+        with self._lock:
+            self._purge_expired_memory_locked()
+            if kind:
+                rows = self._conn.execute(
+                    """
+                    SELECT memory_id, repo_key, kind, fingerprint, file_path, category,
+                           title, summary, payload_json, source_run_id, created_at, expires_at
+                    FROM review_memory WHERE repo_key=? AND kind=?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (repo_key, kind, max(1, min(500, limit))),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT memory_id, repo_key, kind, fingerprint, file_path, category,
+                           title, summary, payload_json, source_run_id, created_at, expires_at
+                    FROM review_memory WHERE repo_key=?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (repo_key, max(1, min(500, limit))),
+                ).fetchall()
+            self._conn.commit()
+        entries: list[ReviewMemoryEntry] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except ValueError:
+                payload = {}
+            entries.append(
+                ReviewMemoryEntry(
+                    memory_id=str(row["memory_id"]),
+                    repo_key=str(row["repo_key"]),
+                    kind=row["kind"],
+                    fingerprint=str(row["fingerprint"] or ""),
+                    file_path=row["file_path"],
+                    category=row["category"],
+                    title=str(row["title"] or ""),
+                    summary=str(row["summary"] or ""),
+                    payload=payload if isinstance(payload, dict) else {},
+                    source_run_id=row["source_run_id"],
+                    created_at=str(row["created_at"]),
+                    expires_at=row["expires_at"],
+                )
+            )
+        return entries
+
+    def delete_memory(self, repo_key: str, memory_id: str) -> bool:
+        """Delete one memory record only inside its owning repository namespace."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM review_memory WHERE repo_key=? AND memory_id=?", (repo_key, memory_id)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_repo_memory(self, repo_key: str) -> int:
+        """Delete all memory for one repository."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM review_memory WHERE repo_key=?", (repo_key,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def purge_expired_memory(self) -> int:
+        """Remove expired memory records across repositories."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM review_memory WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (utc_now_iso(),),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)

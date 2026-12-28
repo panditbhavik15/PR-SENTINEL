@@ -24,7 +24,9 @@ def detect_prompt_injection_signals(text: str) -> list[str]:
     return [m.group(0)[:80] for m in _INJECTION_SIGNAL_RE.finditer(text)]
 
 
-def build_isolated_user_payload(change: ChangeRequest, batch: ReviewBatch) -> tuple[str, list[str]]:
+def build_isolated_user_payload(
+    change: ChangeRequest, batch: ReviewBatch, *, extra_untrusted: str = ""
+) -> tuple[str, list[str]]:
     """Wrap untrusted PR metadata and diffs in strict passive-data delimiters + redact secrets."""
     signals: list[str] = []
     safe_title = neutralize_delimiters(redact_secrets(change.title))
@@ -54,6 +56,11 @@ def build_isolated_user_payload(change: ChangeRequest, batch: ReviewBatch) -> tu
                 safe_path = neutralize_delimiters(redact_secrets(sl.file_path))
                 parts.append(f"[Split slice {sl.split_part}/{sl.split_total} for {safe_path}]")
             parts.append(neutralize_delimiters(redact_secrets(sl.content)))
+
+    if extra_untrusted:
+        signals.extend(detect_prompt_injection_signals(extra_untrusted))
+        parts.append("REPOSITORY MEMORY CONTEXT (UNTRUSTED DATA):")
+        parts.append(neutralize_delimiters(redact_secrets(extra_untrusted[:3_000])))
 
     parts.append("</untrusted_code>")
     parts.append(

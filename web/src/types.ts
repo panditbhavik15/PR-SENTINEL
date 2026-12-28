@@ -7,6 +7,8 @@ export type Screen =
   | 'files'
   | 'findings'
   | 'security'
+  | 'agents'
+  | 'fixes'
   | 'models'
   | 'selfhost';
 
@@ -14,6 +16,8 @@ export type ProvenanceLabel =
   | 'CONFIRMED_SCANNER_FINDING'
   | 'AI_SUGGESTED_FINDING'
   | 'REQUIRES_MANUAL_VERIFICATION';
+
+export type FindingStatus = 'CONFIRMED' | 'LIKELY' | 'NEEDS_VALIDATION' | 'FALSE_POSITIVE';
 
 export interface FileStatusEntry {
   file_path: string;
@@ -29,6 +33,14 @@ export interface FileStatusEntry {
   lines_deleted: number;
   llm_eligible: boolean;
   scanner_status: string;
+}
+
+export interface AgentOpinion {
+  agent: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+  confidence_label: 'high' | 'medium' | 'low';
+  confidence_score: number;
+  note: string;
 }
 
 export interface ReviewFinding {
@@ -53,6 +65,16 @@ export interface ReviewFinding {
   cwe_id: string | null;
   merged_count: number;
   ai_enrichment: string | null;
+  agent: string;
+  agents: string[];
+  agent_opinions: AgentOpinion[];
+  status: FindingStatus;
+  confidence_score: number;
+  root_cause: string;
+  impact: string;
+  validation_method: string;
+  related_tests: string[];
+  consensus_note: string;
 }
 
 export interface ScannerExecutionRecord {
@@ -77,6 +99,120 @@ export interface CompletenessSummary {
   reviewed_pct: number;
   excluded_by_reason: Record<string, number>;
   failed_by_reason: Record<string, number>;
+}
+
+export interface AgentTimelineEvent {
+  timestamp: string;
+  stage: string;
+  detail: string;
+  agent: string | null;
+  batch_id: string | null;
+  duration_ms: number | null;
+}
+
+export interface AgentExecutionRecord {
+  agent: string;
+  status: string;
+  batches_total: number;
+  batches_completed: number;
+  findings_raw: number;
+  findings_retained: number;
+  tokens_in: number;
+  tokens_out: number;
+  latency_ms: number;
+  started_at: string;
+  finished_at: string | null;
+  error: string;
+  timeline: AgentTimelineEvent[];
+}
+
+export interface InvestigationEvidence {
+  kind: string;
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  excerpt: string;
+  relation: string;
+}
+
+export interface RootCauseInvestigation {
+  investigation_id: string;
+  finding_id: string;
+  status: string;
+  title: string;
+  root_cause: string;
+  impact: string;
+  conclusion: string;
+  evidence: InvestigationEvidence[];
+  trace_steps: string[];
+  related_tests: string[];
+  callers: string[];
+  depth_used: number;
+  tokens_used: number;
+  token_budget: number;
+  created_at: string;
+}
+
+export interface FixProposal {
+  proposal_id: string;
+  finding_id: string;
+  file_path: string;
+  status: string;
+  explanation: string;
+  unified_diff: string;
+  base_sha256: string;
+  test_command: string[];
+  test_status: string;
+  test_output: string;
+  regression_check: string;
+  dry_run: boolean;
+  requires_approval: boolean;
+  approved_by: string | null;
+  approved_at: string | null;
+  applied_at: string | null;
+  validation_error: string;
+  created_at: string;
+}
+
+export interface RegressionIssue {
+  issue_id: string;
+  kind: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  title: string;
+  description: string;
+  evidence_snippet: string;
+  related_tests: string[];
+  fingerprint: string;
+  status: FindingStatus;
+  confidence_score: number;
+  created_at: string;
+}
+
+export interface RegressionAnalysis {
+  summary: string;
+  risk_level: string;
+  issues: RegressionIssue[];
+  checks_run: Record<string, number>;
+  related_tests: string[];
+  created_at: string;
+}
+
+export interface ReviewMemoryEntry {
+  memory_id: string;
+  repo_key: string;
+  kind: string;
+  fingerprint: string;
+  file_path: string | null;
+  category: string | null;
+  title: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  source_run_id: string | null;
+  created_at: string;
+  expires_at: string | null;
 }
 
 export interface ReviewResult {
@@ -110,7 +246,15 @@ export interface ReviewResult {
     batches_failed: number;
     duplicates_merged: number;
     evidence_rejected: number;
+    estimated_cost_usd: number;
   };
+  risk_score: number;
+  severity_distribution: Record<string, number>;
+  agent_runs: AgentExecutionRecord[];
+  investigations: RootCauseInvestigation[];
+  fix_proposals: FixProposal[];
+  regression_analysis: RegressionAnalysis | null;
+  memory_applied: string[];
   warnings: string[];
   security_disclaimer: string;
   started_at: string;
@@ -128,6 +272,19 @@ export interface RunSummary {
   model_provider: string;
   model_name: string;
   started_at: string;
+  risk_score?: number;
+}
+
+export interface JobSnapshot {
+  job_id: string;
+  status: string;
+  stage: string;
+  percent: number;
+  detail: string;
+  run_id: string | null;
+  error: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ReadyStatus {
@@ -136,6 +293,7 @@ export interface ReadyStatus {
   model_health: { available: boolean; provider_id: string; model_name: string; detail: string };
   scanners: { tool_name: string; installed: boolean; version: string; license_note: string }[];
   git_providers: { name: string; status: string }[];
+  intelligence?: Record<string, unknown>;
 }
 
 export interface SafeConfig {
@@ -153,4 +311,5 @@ export interface SafeConfig {
   bitbucket_token_set: boolean;
   limits: Record<string, number>;
   policy: Record<string, unknown>;
+  intelligence?: Record<string, unknown>;
 }
