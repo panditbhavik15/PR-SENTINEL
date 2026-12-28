@@ -9,6 +9,7 @@ from typing import Any
 
 from pr_sentinel.autofix.generator import FixGenerator, compute_fix_cache_key
 from pr_sentinel.autofix.models import (
+    AuditAction,
     AutoFixMetrics,
     FixAuditEntry,
     FixProposal,
@@ -52,7 +53,7 @@ class AutoFixEngine:
     def _audit(
         self,
         proposal: FixProposal,
-        action: str,
+        action: AuditAction,
         actor: str,
         status: str,
         detail: str = "",
@@ -61,7 +62,7 @@ class AutoFixEngine:
             audit_id=f"aud-{uuid.uuid4().hex[:12]}",
             fix_id=proposal.fix_id,
             run_id=proposal.run_id,
-            action=action,  # type: ignore[arg-type]
+            action=action,
             actor=actor,
             status=status,
             patch_sha256=proposal.patch_sha256,

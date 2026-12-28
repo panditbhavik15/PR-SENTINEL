@@ -48,9 +48,11 @@ class PrioritizationEngine:
             if cat and finding.category != cat:
                 continue
             raw_bonus = rule.get("score_bonus", 0.0)
+            if isinstance(raw_bonus, bool) or not isinstance(raw_bonus, (int, float, str)):
+                continue
             try:
-                bonus += float(raw_bonus)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
+                bonus += float(raw_bonus)
+            except ValueError:
                 continue
         return bonus
 

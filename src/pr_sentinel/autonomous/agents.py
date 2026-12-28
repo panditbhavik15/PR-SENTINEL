@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pr_sentinel.autofix.engine import AutoFixEngine
 from pr_sentinel.autonomous.indexer import RepositoryIntelligenceEngine, extract_manifest_changes
@@ -34,10 +34,12 @@ from pr_sentinel.config import AutoFixConfig, AutonomousConfig, LimitsConfig, Re
 from pr_sentinel.core.dedup import deduplicate_findings
 from pr_sentinel.core.engine import ReviewEngine
 from pr_sentinel.core.models import (
+    FindingCategory,
     NormalizedDiff,
     ProvenanceLabel,
     ReviewFinding,
     ReviewResult,
+    Severity,
     VerificationState,
     utc_now_iso,
 )
@@ -144,8 +146,8 @@ def _sec_finding(
     title: str,
     snippet: str,
     *,
-    category: str = "security",
-    severity: str = "high",
+    category: FindingCategory = "security",
+    severity: Severity = "high",
     cwe_id: str | None = None,
     tool: str = "autonomous-security",
     provenance: ProvenanceLabel = ProvenanceLabel.CONFIRMED_SCANNER_FINDING,
@@ -153,7 +155,7 @@ def _sec_finding(
 ) -> ReviewFinding:
     return ReviewFinding(
         finding_id="sec-" + uuid.uuid4().hex[:10],
-        category=category,  # type: ignore[arg-type]
+        category=category,
         title=title[:140],
         description=f"[{tool}] {title}",
         file_path=file_path,
@@ -161,7 +163,7 @@ def _sec_finding(
         line_end=max(1, line_no),
         evidence_snippet=redact_secrets(snippet)[:200],
         why_it_matters="Flagged by automated security/architecture inspection.",
-        severity=severity,  # type: ignore[arg-type]
+        severity=severity,
         confidence_label="high" if provenance == ProvenanceLabel.CONFIRMED_SCANNER_FINDING else "medium",
         confidence_basis="deterministic_rule",
         suggested_remediation=remediation,
@@ -459,13 +461,22 @@ class FixAgent:
         if not self.autofix_config.enabled or ctx.workspace is None or not ctx.review_run_id:
             return {"generated_fixes": 0, "skipped": True}, 0, 0, 0.0, provider.provider_id, provider.model_name
 
-        # Only propose fixes for eligible code/security findings on real files in workspace.
-        eligible = [
-            f
-            for f in ctx.shared_findings
-            if f.category in ("security", "runtime_bug", "error_handling", "type_null", "configuration")
-            and (ctx.workspace / f.file_path).is_file()
-        ][:4]
+        # Only propose fixes for eligible code/security findings on real files contained in workspace.
+        ws = ctx.workspace
+        ws_root = ws.resolve()
+        eligible: list[ReviewFinding] = []
+        for f in ctx.shared_findings:
+            if f.category not in ("security", "runtime_bug", "error_handling", "type_null", "configuration"):
+                continue
+            try:
+                cand = (ws_root / f.file_path).resolve()
+                cand.relative_to(ws_root)
+            except (OSError, ValueError):
+                continue
+            if cand.is_file():
+                eligible.append(f)
+            if len(eligible) >= 4:
+                break
         if not eligible:
             return {"generated_fixes": 0}, 0, 0, 0.0, provider.provider_id, provider.model_name
 
@@ -476,7 +487,7 @@ class FixAgent:
             offline=self.router.offline,
         )
         props, errs = eng.generate_fixes_concurrent(
-            ctx.review_run_id, eligible, ctx.workspace, max_concurrency=min(2, self.autofix_config.max_concurrency)
+            ctx.review_run_id, eligible, ws, max_concurrency=min(2, self.autofix_config.max_concurrency)
         )
         ctx.candidate_fix_ids.extend(p.fix_id for p in props)
         t_in = sum(p.tokens_in for p in props)
@@ -532,7 +543,7 @@ class CoordinatorAgent:
         logs: list[AgentEventLog],
         workflow_id: str,
         role: AgentRole,
-        level: str,
+        level: Literal["INFO", "WARNING", "ERROR"],
         message: str,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -540,7 +551,7 @@ class CoordinatorAgent:
             log_id="log-" + uuid.uuid4().hex[:12],
             workflow_id=workflow_id,
             agent_role=role,
-            level=level,  # type: ignore[arg-type]
+            level=level,
             message=redact_secrets(message)[:500],
             metadata=metadata or {},
         )
