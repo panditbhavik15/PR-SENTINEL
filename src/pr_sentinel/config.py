@@ -218,6 +218,50 @@ class AutoFixConfig(BaseModel):
     token_cost_output_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
 
 
+class AutonomousConfig(BaseModel):
+    """Configurable controls for Phase 5 Autonomous Repository Intelligence."""
+
+    enabled: bool = True
+    max_concurrency: int = Field(default=4, ge=1, le=16)
+    task_timeout_s: float = Field(default=90.0, gt=0.5, le=600.0)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    max_index_files: int = Field(default=2_000, ge=10, le=50_000)
+    max_index_file_bytes: int = Field(default=262_144, ge=1_024, le=10_000_000)
+    fast_model_provider: str = ""
+    fast_model_name: str = ""
+    reasoning_model_provider: str = ""
+    reasoning_model_name: str = ""
+    schedule_interval_s: float = Field(default=0.0, ge=0.0, le=86_400.0)
+    auto_publish_comments: bool = False
+    cost_fast_in_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
+    cost_fast_out_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
+    cost_reasoning_in_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
+    cost_reasoning_out_per_1k: float = Field(default=0.0, ge=0.0, le=100.0)
+    priority_path_weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "auth": 1.35,
+            "security": 1.4,
+            "payment": 1.45,
+            "billing": 1.35,
+            "crypto": 1.4,
+            "db": 1.2,
+            "migrations": 1.25,
+            "api": 1.15,
+            "server": 1.15,
+        }
+    )
+    priority_severity_weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "critical": 45.0,
+            "high": 32.0,
+            "medium": 20.0,
+            "low": 10.0,
+            "info": 4.0,
+        }
+    )
+    custom_priority_rules: list[dict[str, object]] = Field(default_factory=list)
+
+
 class SentinelConfig(BaseModel):
     """Top-level validated PR Sentinel configuration."""
 
@@ -269,6 +313,7 @@ class SentinelConfig(BaseModel):
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     ci_policy: CIPolicyConfig = Field(default_factory=CIPolicyConfig)
     autofix: AutoFixConfig = Field(default_factory=AutoFixConfig)
+    autonomous: AutonomousConfig = Field(default_factory=AutonomousConfig)
 
     @field_validator("model_name")
     @classmethod
@@ -350,6 +395,7 @@ class SentinelConfig(BaseModel):
             "performance": self.performance.model_dump(),
             "ci_policy": self.ci_policy.model_dump(),
             "autofix": self.autofix.model_dump(),
+            "autonomous": self.autonomous.model_dump(),
         }
 
 
@@ -611,6 +657,33 @@ def load_config(config_file: Path | None = None, env: dict[str, str] | None = No
         ]
     if autofix_data:
         data["autofix"] = autofix_data
+
+    auto_data: dict[str, object] = {}
+    existing_auto = data.get("autonomous")
+    if isinstance(existing_auto, dict):
+        auto_data.update(existing_auto)
+    if "PR_SENTINEL_AUTONOMOUS_ENABLED" in source_env:
+        auto_data["enabled"] = _parse_bool(
+            source_env["PR_SENTINEL_AUTONOMOUS_ENABLED"], "PR_SENTINEL_AUTONOMOUS_ENABLED"
+        )
+    if "PR_SENTINEL_AUTONOMOUS_AUTO_PUBLISH" in source_env:
+        auto_data["auto_publish_comments"] = _parse_bool(
+            source_env["PR_SENTINEL_AUTONOMOUS_AUTO_PUBLISH"], "PR_SENTINEL_AUTONOMOUS_AUTO_PUBLISH"
+        )
+    for env_name, field_name in (
+        ("PR_SENTINEL_AUTONOMOUS_MAX_CONCURRENCY", "max_concurrency"),
+        ("PR_SENTINEL_AUTONOMOUS_TASK_TIMEOUT_S", "task_timeout_s"),
+        ("PR_SENTINEL_AUTONOMOUS_MAX_RETRIES", "max_retries"),
+        ("PR_SENTINEL_AUTONOMOUS_SCHEDULE_INTERVAL_S", "schedule_interval_s"),
+        ("PR_SENTINEL_AUTONOMOUS_FAST_PROVIDER", "fast_model_provider"),
+        ("PR_SENTINEL_AUTONOMOUS_FAST_MODEL", "fast_model_name"),
+        ("PR_SENTINEL_AUTONOMOUS_REASONING_PROVIDER", "reasoning_model_provider"),
+        ("PR_SENTINEL_AUTONOMOUS_REASONING_MODEL", "reasoning_model_name"),
+    ):
+        if env_name in source_env and source_env[env_name].strip():
+            auto_data[field_name] = source_env[env_name].strip()
+    if auto_data:
+        data["autonomous"] = auto_data
 
     try:
         return SentinelConfig.model_validate(data)

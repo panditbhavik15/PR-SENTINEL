@@ -32,9 +32,13 @@ from pr_sentinel.core.models import FixProposal, ReviewResult
 from pr_sentinel.core.redaction import redact_secrets
 from pr_sentinel.errors import SecurityPolicyError, SentinelError
 from pr_sentinel.autofix.engine import AutoFixEngine
+from pr_sentinel.autonomous.agents import CoordinatorAgent
+from pr_sentinel.autonomous.indexer import RepositoryIntelligenceEngine
+from pr_sentinel.autonomous.models import RepoEvent, RepoEventType
+from pr_sentinel.autonomous.monitor import RepositoryMonitor
 from pr_sentinel.config import SentinelConfig, load_config
 from pr_sentinel.core.engine import ReviewEngine
-from pr_sentinel.errors import AutoFixError, SecurityPolicyError
+from pr_sentinel.errors import AutoFixError, AutonomousError, SecurityPolicyError
 from pr_sentinel.exporters.json_export import export_json
 from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
@@ -158,6 +162,24 @@ class RegenerateFixRequest(BaseModel):
     feedback: str = ""
     model_provider: str | None = None
     actor: str = "developer"
+
+
+class IndexRepoRequest(BaseModel):
+    repo_id: str
+    workspace_path: str = "."
+
+
+class RunAutonomousRequest(BaseModel):
+    repo_id: str = ""
+    local_repo_path: str = "."
+    base_ref: str = "main"
+    head_ref: str = "HEAD"
+    patch_path: str | None = None
+    pr_number: int | None = None
+    event_type: str = "manual_scan"
+    model_provider: str | None = None
+    generate_fixes: bool = True
+    run_regression_tests: bool = False
 
 
 def _build_model_provider(config: SentinelConfig, override: str | None = None) -> ModelProvider:
@@ -792,6 +814,159 @@ def create_app(
             return _error(403, "SECURITY_POLICY_ERROR", str(exc))
         except AutoFixError as exc:
             return _error(404 if "unknown fix_id" in str(exc) else 400, "AUTOFIX_ERROR", str(exc))
+
+    # ---- Phase 5: Autonomous Repository Intelligence routes -------------
+    def _build_coordinator(provider_override: str | None = None) -> CoordinatorAgent:
+        fast_name = provider_override or cfg.autonomous.fast_model_provider or cfg.model_provider
+        reas_name = provider_override or cfg.autonomous.reasoning_model_provider or fast_name
+        fast_prov = _build_model_provider(cfg, fast_name)
+        reas_prov = _build_model_provider(cfg, reas_name)
+        return CoordinatorAgent(
+            store=db,
+            fast_provider=fast_prov,
+            reasoning_provider=reas_prov,
+            autonomous_config=cfg.autonomous,
+            limits=cfg.limits,
+            policy=cfg.policy,
+            autofix_config=cfg.autofix,
+            offline=cfg.offline,
+        )
+
+    @app.post("/api/v1/autonomous/webhooks/github")
+    async def autonomous_webhook_github(
+        request: Request,
+        x_github_event: str = Header(default="push"),
+        x_github_delivery: str = Header(default=""),
+        x_hub_signature_256: str = Header(default=""),
+    ) -> Response:
+        raw = await request.body()
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        monitor = RepositoryMonitor(db, webhook_secret=cfg.github_webhook_secret.get_secret_value())
+        try:
+            event, is_dup = monitor.parse_github_event(
+                event_name=x_github_event,
+                delivery_id=x_github_delivery,
+                payload=payload,
+                raw_body=raw,
+                signature_header=x_hub_signature_256,
+                verify_signature=True,
+            )
+        except SecurityPolicyError as exc:
+            return _error(401, "INVALID_SIGNATURE", str(exc))
+        if is_dup:
+            return JSONResponse(status_code=200, content={"accepted": False, "duplicate": True})
+        assert event is not None
+        return JSONResponse(
+            status_code=202,
+            content={"accepted": True, "duplicate": False, "event": event.model_dump(mode="json")},
+        )
+
+    @app.post("/api/v1/autonomous/index", dependencies=[Depends(require_api_auth)])
+    def autonomous_index(req: IndexRepoRequest) -> Any:
+        ws = Path(req.workspace_path).resolve()
+        if not ws.is_dir():
+            return _error(400, "INVALID_WORKSPACE", f"workspace directory not found: {ws}")
+        idx = RepositoryIntelligenceEngine(
+            db,
+            max_files=cfg.autonomous.max_index_files,
+            max_file_bytes=cfg.autonomous.max_index_file_bytes,
+        )
+        try:
+            snap = idx.index_repository(req.repo_id, ws)
+            return snap.model_dump(mode="json")
+        except SecurityPolicyError as exc:
+            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+
+    @app.get("/api/v1/autonomous/index/{repo_id:path}/summary", dependencies=[Depends(require_api_auth)])
+    def autonomous_index_summary(repo_id: str) -> dict[str, Any]:
+        idx = RepositoryIntelligenceEngine(db)
+        return idx.summarize_index(repo_id).model_dump(mode="json")
+
+    @app.get("/api/v1/autonomous/index/{repo_id:path}/search", dependencies=[Depends(require_api_auth)])
+    def autonomous_index_search(
+        repo_id: str,
+        q: str = Query(min_length=1),
+        top_k: int = Query(default=8, ge=1, le=50),
+    ) -> dict[str, Any]:
+        idx = RepositoryIntelligenceEngine(db)
+        hits = idx.search(repo_id, q, top_k=top_k)
+        return {"repo_id": repo_id, "query": q, "hits": [h.model_dump(mode="json") for h in hits]}
+
+    @app.post("/api/v1/autonomous/workflows/run", dependencies=[Depends(require_api_auth)], status_code=201)
+    def autonomous_run_workflow(req: RunAutonomousRequest) -> Any:
+        adapter = LocalGitAdapter()
+        if req.patch_path:
+            target = ReviewTarget(repo_ref=req.repo_id or Path(req.patch_path).stem, patch_file=Path(req.patch_path))
+            ws: Path | None = None
+            repo_id = req.repo_id or Path(req.patch_path).stem
+        else:
+            ws = Path(req.local_repo_path).resolve()
+            repo_id = req.repo_id or ws.name
+            target = ReviewTarget(repo_ref=repo_id, local_path=ws, base_ref=req.base_ref, head_ref=req.head_ref)
+        try:
+            ev_type = RepoEventType(req.event_type)
+        except ValueError:
+            ev_type = RepoEventType.MANUAL_SCAN
+        try:
+            diff = adapter.fetch_diff(target)
+            event = RepoEvent(
+                event_id="manual-" + uuid.uuid4().hex[:12],
+                provider="local",
+                repo_id=repo_id,
+                event_type=ev_type,
+                pr_number=req.pr_number,
+                base_ref=req.base_ref,
+                head_ref=req.head_ref,
+                before_sha=diff.change.base_sha,
+                after_sha=diff.change.head_sha,
+                summary=f"Manual autonomous workflow on {repo_id}",
+            )
+            db.save_autonomous_event(event, status="PROCESSED")
+            coord = _build_coordinator(req.model_provider)
+            res = coord.execute_workflow(
+                event=event,
+                diff=diff,
+                workspace=ws,
+                generate_fixes=req.generate_fixes,
+                run_regression_tests=req.run_regression_tests,
+            )
+            return res.model_dump(mode="json")
+        except SecurityPolicyError as exc:
+            return _error(403, "SECURITY_POLICY_ERROR", str(exc))
+        except AutonomousError as exc:
+            return _error(400, "AUTONOMOUS_ERROR", str(exc))
+        except Exception as exc:
+            return _error(400, "WORKFLOW_FAILED", str(exc))
+
+    @app.get("/api/v1/autonomous/workflows", dependencies=[Depends(require_api_auth)])
+    def autonomous_list_workflows(repo_id: str = Query(default=""), limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        runs = db.list_agent_runs(repo_id=repo_id or None, limit=limit)
+        return {"count": len(runs), "workflows": [r.model_dump(mode="json") for r in runs]}
+
+    @app.get("/api/v1/autonomous/workflows/{workflow_id}", dependencies=[Depends(require_api_auth)])
+    def autonomous_get_workflow(workflow_id: str) -> Any:
+        run = db.get_agent_run(workflow_id)
+        if run is None:
+            return _error(404, "NOT_FOUND", f"unknown workflow_id {workflow_id!r}")
+        return run.model_dump(mode="json")
+
+    @app.get("/api/v1/autonomous/recommendations", dependencies=[Depends(require_api_auth)])
+    def autonomous_recommendations(
+        repo_id: str = Query(default=""),
+        severity: str = Query(default=""),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        items = db.list_recommendations(repo_id=repo_id or None, severity=severity or None, limit=limit)
+        return {"count": len(items), "recommendations": [r.model_dump(mode="json") for r in items]}
+
+    @app.get("/api/v1/autonomous/events", dependencies=[Depends(require_api_auth)])
+    def autonomous_events(repo_id: str = Query(default=""), limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        events = db.list_autonomous_events(repo_id=repo_id or None, limit=limit)
+        return {"count": len(events), "events": events}
+
+    @app.get("/api/v1/autonomous/metrics", dependencies=[Depends(require_api_auth)])
+    def autonomous_metrics(repo_id: str = Query(default="")) -> dict[str, Any]:
+        return db.get_autonomous_metrics(repo_id=repo_id or None).model_dump(mode="json")
 
     if STATIC_DIR.is_dir():
         assets_dir = STATIC_DIR / "assets"

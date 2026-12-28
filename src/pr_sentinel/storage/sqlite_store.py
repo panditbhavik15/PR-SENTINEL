@@ -285,31 +285,6 @@ class SQLiteCheckpointStore:
         """Return True if delivery is new; False if duplicate replay."""
         if not delivery_id:
             return True
-        with self._lock:
-            try:
-                self._conn.execute(
-                    "INSERT INTO webhook_deliveries (delivery_id, provider, received_at) VALUES (?, ?, ?)",
-                    (delivery_id, provider, utc_now_iso()),
-                )
-                self._conn.commit()
-                return True
-            except sqlite3.IntegrityError:
-                return False
-
-    def record_feedback(self, run_id: str, finding_id: str, verdict: str, note: str = "") -> int:
-        with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO finding_feedback (run_id, finding_id, verdict, note, created_at) VALUES (?, ?, ?, ?, ?)",
-                (run_id, finding_id, verdict, note[:500], utc_now_iso()),
-            )
-            self._conn.commit()
-            return int(cur.lastrowid or 0)
-
-    def delete_run(self, run_id: str) -> bool:
-        with self._lock:
-            with self._conn:
-                self._conn.execute("DELETE FROM finding_feedback WHERE run_id=?", (run_id,))
-                cur = self._conn.execute("DELETE FROM review_runs WHERE run_id=?", (run_id,))
             return cur.rowcount > 0
 
     def purge_older_than(self, days: int) -> int:
@@ -693,3 +668,495 @@ class SQLiteCheckpointStore:
                 (fix_id,),
             ).fetchall()
             return [FixAuditEntry(**dict(r)) for r in rows]
+
+    # ---- Phase 5: Autonomous Repository Intelligence persistence (thread-safe) ----
+    def get_repo_file_hashes(self, repo_id: str) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT file_path, sha256 FROM repo_index_files WHERE repo_id=?", (repo_id,)
+            ).fetchall()
+            return {str(r["file_path"]): str(r["sha256"]) for r in rows}
+
+    def upsert_repo_indexed_file(self, item: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO repo_index_files (
+                    repo_id, file_path, sha256, language, size_bytes, is_test,
+                    imports_json, endpoints_json, models_json, metrics_json, search_text, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo_id, file_path) DO UPDATE SET
+                    sha256=excluded.sha256,
+                    language=excluded.language,
+                    size_bytes=excluded.size_bytes,
+                    is_test=excluded.is_test,
+                    imports_json=excluded.imports_json,
+                    endpoints_json=excluded.endpoints_json,
+                    models_json=excluded.models_json,
+                    metrics_json=excluded.metrics_json,
+                    search_text=excluded.search_text,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    item.repo_id,
+                    item.file_path,
+                    item.sha256,
+                    item.language,
+                    item.size_bytes,
+                    1 if item.is_test else 0,
+                    json.dumps(item.imports),
+                    json.dumps([e.model_dump(mode="json") for e in item.endpoints]),
+                    json.dumps([m.model_dump(mode="json") for m in item.models]),
+                    json.dumps({"line_count": item.line_count, "max_complexity": item.max_complexity}),
+                    item.search_text,
+                    utc_now_iso(),
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM repo_index_symbols WHERE repo_id=? AND file_path=?",
+                (item.repo_id, item.file_path),
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO repo_index_symbols (
+                    repo_id, file_path, name, kind, line_start, line_end, complexity, signature, docstring
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        item.repo_id,
+                        item.file_path,
+                        s.name,
+                        s.kind,
+                        s.line_start,
+                        s.line_end,
+                        s.complexity,
+                        s.signature,
+                        s.docstring,
+                    )
+                    for s in item.symbols
+                ],
+            )
+            self._conn.commit()
+
+    def delete_repo_indexed_files(self, repo_id: str, paths: list[str]) -> None:
+        with self._lock:
+            self._conn.executemany(
+                "DELETE FROM repo_index_files WHERE repo_id=? AND file_path=?",
+                [(repo_id, p) for p in paths],
+            )
+            self._conn.executemany(
+                "DELETE FROM repo_index_symbols WHERE repo_id=? AND file_path=?",
+                [(repo_id, p) for p in paths],
+            )
+            self._conn.commit()
+
+    def load_repo_indexed_files(self, repo_id: str) -> list[Any]:
+        from pr_sentinel.autonomous.models import IndexedFile, RepoEndpoint, RepoSchemaModel
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM repo_index_files WHERE repo_id=? ORDER BY file_path", (repo_id,)
+            ).fetchall()
+            out = []
+            for r in rows:
+                metrics = json.loads(str(r["metrics_json"] or "{}"))
+                out.append(
+                    IndexedFile(
+                        repo_id=str(r["repo_id"]),
+                        file_path=str(r["file_path"]),
+                        sha256=str(r["sha256"]),
+                        language=str(r["language"]),
+                        size_bytes=int(r["size_bytes"]),
+                        is_test=bool(r["is_test"]),
+                        line_count=int(metrics.get("line_count", 0)),
+                        max_complexity=int(metrics.get("max_complexity", 1)),
+                        imports=json.loads(str(r["imports_json"] or "[]")),
+                        endpoints=[RepoEndpoint.model_validate(e) for e in json.loads(str(r["endpoints_json"] or "[]"))],
+                        models=[RepoSchemaModel.model_validate(m) for m in json.loads(str(r["models_json"] or "[]"))],
+                        search_text=str(r["search_text"] or ""),
+                    )
+                )
+            return out
+
+    def load_repo_symbols(self, repo_id: str, file_path: str) -> list[Any]:
+        from pr_sentinel.autonomous.models import IndexedSymbol
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT file_path, name, kind, line_start, line_end, complexity, signature, docstring
+                FROM repo_index_symbols WHERE repo_id=? AND file_path=? ORDER BY line_start
+                """,
+                (repo_id, file_path),
+            ).fetchall()
+            return [IndexedSymbol(**dict(r)) for r in rows]
+
+    def count_repo_symbols(self, repo_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM repo_index_symbols WHERE repo_id=?", (repo_id,)
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def replace_repo_edges(self, repo_id: str, edges: list[Any]) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM repo_index_edges WHERE repo_id=?", (repo_id,))
+            self._conn.executemany(
+                "INSERT INTO repo_index_edges (repo_id, source_file, target_file, kind, symbol) VALUES (?, ?, ?, ?, ?)",
+                [(repo_id, e.source_file, e.target_file, e.kind, e.symbol) for e in edges],
+            )
+            self._conn.commit()
+
+    def load_repo_edges(self, repo_id: str) -> list[Any]:
+        from pr_sentinel.core.models import DependencyEdge
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source_file, target_file, kind, symbol FROM repo_index_edges WHERE repo_id=?",
+                (repo_id,),
+            ).fetchall()
+            return [DependencyEdge(**dict(r)) for r in rows]
+
+    def has_autonomous_event(self, event_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM autonomous_events WHERE event_id=?", (event_id,)
+            ).fetchone()
+            return row is not None
+
+    def save_autonomous_event(self, event: Any, *, status: str = "QUEUED") -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO autonomous_events (
+                    event_id, provider, repo_id, event_type, pr_number, before_sha, after_sha,
+                    forced, status, payload_summary_json, received_at, processed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET status=excluded.status, processed_at=excluded.processed_at
+                """,
+                (
+                    event.event_id,
+                    event.provider,
+                    event.repo_id,
+                    event.event_type.value,
+                    event.pr_number,
+                    event.before_sha,
+                    event.after_sha,
+                    1 if event.forced else 0,
+                    status,
+                    json.dumps({"summary": event.summary, "workflow_name": event.workflow_name, "deps": event.changed_dependencies}),
+                    event.received_at,
+                    utc_now_iso() if status != "QUEUED" else None,
+                ),
+            )
+            self._conn.commit()
+
+    def list_autonomous_events(self, *, repo_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        rf = repo_id or None
+        lim = max(1, min(500, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT event_id, provider, repo_id, event_type, pr_number, before_sha, after_sha,
+                       forced, status, payload_summary_json, received_at, processed_at
+                FROM autonomous_events
+                WHERE (? IS NULL OR repo_id=?)
+                ORDER BY received_at DESC LIMIT ?
+                """,
+                (rf, rf, lim),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_recent_events(self, repo_id: str, event_type: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM autonomous_events WHERE repo_id=? AND event_type=?",
+                (repo_id, event_type),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def save_agent_run(self, result: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_runs (
+                    workflow_id, event_id, repo_id, event_type, pr_number, base_sha, head_sha,
+                    status, result_json, started_at, finished_at, duration_ms, tokens_in, tokens_out,
+                    estimated_cost_usd, retry_count, failed_tasks
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workflow_id) DO UPDATE SET
+                    status=excluded.status,
+                    result_json=excluded.result_json,
+                    finished_at=excluded.finished_at,
+                    duration_ms=excluded.duration_ms,
+                    tokens_in=excluded.tokens_in,
+                    tokens_out=excluded.tokens_out,
+                    estimated_cost_usd=excluded.estimated_cost_usd,
+                    retry_count=excluded.retry_count,
+                    failed_tasks=excluded.failed_tasks
+                """,
+                (
+                    result.workflow_id,
+                    result.event_id,
+                    result.repo_id,
+                    result.event_type.value,
+                    result.pr_number,
+                    result.base_sha,
+                    result.head_sha,
+                    result.status,
+                    result.model_dump_json(),
+                    result.started_at,
+                    result.finished_at or None,
+                    result.duration_ms,
+                    result.tokens_in,
+                    result.tokens_out,
+                    result.estimated_cost_usd,
+                    result.retry_count,
+                    result.failed_tasks,
+                ),
+            )
+            self._conn.commit()
+
+    def get_agent_run(self, workflow_id: str) -> Any:
+        from pr_sentinel.autonomous.models import AutonomousWorkflowResult
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT result_json FROM agent_runs WHERE workflow_id=?", (workflow_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return AutonomousWorkflowResult.model_validate_json(str(row["result_json"]))
+
+    def list_agent_runs(self, *, repo_id: str | None = None, limit: int = 100) -> list[Any]:
+        from pr_sentinel.autonomous.models import AutonomousWorkflowResult
+
+        rf = repo_id or None
+        lim = max(1, min(500, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT result_json FROM agent_runs
+                WHERE (? IS NULL OR repo_id=?)
+                ORDER BY started_at DESC LIMIT ?
+                """,
+                (rf, rf, lim),
+            ).fetchall()
+            return [AutonomousWorkflowResult.model_validate_json(str(r["result_json"])) for r in rows]
+
+    def save_agent_task(self, task: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_tasks (
+                    task_id, workflow_id, agent_role, priority, status, model_provider, model_name,
+                    attempts, duration_ms, tokens_in, tokens_out, estimated_cost_usd,
+                    error_detail, summary_json, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    status=excluded.status,
+                    attempts=excluded.attempts,
+                    duration_ms=excluded.duration_ms,
+                    tokens_in=excluded.tokens_in,
+                    tokens_out=excluded.tokens_out,
+                    estimated_cost_usd=excluded.estimated_cost_usd,
+                    error_detail=excluded.error_detail,
+                    summary_json=excluded.summary_json,
+                    finished_at=excluded.finished_at
+                """,
+                (
+                    task.task_id,
+                    task.workflow_id,
+                    task.agent_role.value,
+                    task.priority,
+                    task.status,
+                    task.model_provider,
+                    task.model_name,
+                    task.attempts,
+                    task.duration_ms,
+                    task.tokens_in,
+                    task.tokens_out,
+                    task.estimated_cost_usd,
+                    task.error_detail,
+                    json.dumps(task.summary),
+                    task.started_at,
+                    task.finished_at,
+                ),
+            )
+            self._conn.commit()
+
+    def record_agent_event(self, entry: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_events (log_id, workflow_id, agent_role, level, message, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.log_id,
+                    entry.workflow_id,
+                    entry.agent_role.value,
+                    entry.level,
+                    entry.message,
+                    json.dumps(entry.metadata),
+                    entry.created_at,
+                ),
+            )
+            self._conn.commit()
+
+    def load_open_issue_history(self, repo_id: str) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM issue_history WHERE repo_id=? AND status='open'", (repo_id,)
+            ).fetchall()
+            return {str(r["fingerprint"]): dict(r) for r in rows}
+
+    def update_issue_history(
+        self,
+        *,
+        repo_id: str,
+        workflow_id: str,
+        current_sha: str,
+        prioritized: list[Any],
+        resolved_fingerprints: list[str],
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            for pf in prioritized:
+                self._conn.execute(
+                    """
+                    INSERT INTO issue_history (
+                        repo_id, fingerprint, first_seen_sha, last_seen_sha, last_workflow_id,
+                        status, severity, category, file_path, title, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
+                    ON CONFLICT(repo_id, fingerprint) DO UPDATE SET
+                        last_seen_sha=excluded.last_seen_sha,
+                        last_workflow_id=excluded.last_workflow_id,
+                        status='open',
+                        severity=excluded.severity,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        repo_id,
+                        pf.fingerprint,
+                        current_sha,
+                        current_sha,
+                        workflow_id,
+                        pf.finding.severity,
+                        pf.finding.category,
+                        pf.finding.file_path,
+                        pf.finding.title[:160],
+                        now,
+                    ),
+                )
+            for fp in resolved_fingerprints:
+                self._conn.execute(
+                    "UPDATE issue_history SET status='resolved', updated_at=? WHERE repo_id=? AND fingerprint=?",
+                    (now, repo_id, fp),
+                )
+            self._conn.commit()
+
+    def save_recommendation(self, rec: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO autonomous_recommendations (
+                    rec_id, workflow_id, repo_id, category, severity, priority_score, title, rec_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rec_id) DO UPDATE SET priority_score=excluded.priority_score, rec_json=excluded.rec_json
+                """,
+                (
+                    rec.rec_id,
+                    rec.workflow_id,
+                    rec.repo_id,
+                    rec.category,
+                    rec.severity,
+                    rec.priority_score,
+                    rec.title,
+                    rec.model_dump_json(),
+                    rec.created_at,
+                ),
+            )
+            self._conn.commit()
+
+    def list_recommendations(
+        self,
+        *,
+        repo_id: str | None = None,
+        severity: str | None = None,
+        limit: int = 200,
+    ) -> list[Any]:
+        from pr_sentinel.autonomous.models import Recommendation
+
+        rf = repo_id or None
+        sf = severity.lower() if severity else None
+        lim = max(1, min(1000, limit))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT rec_json FROM autonomous_recommendations
+                WHERE (? IS NULL OR repo_id=?) AND (? IS NULL OR severity=?)
+                ORDER BY priority_score DESC, created_at DESC LIMIT ?
+                """,
+                (rf, rf, sf, sf, lim),
+            ).fetchall()
+            return [Recommendation.model_validate_json(str(r["rec_json"])) for r in rows]
+
+    def has_comment_marker(self, marker_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM comment_markers WHERE marker_key=?", (marker_key,)
+            ).fetchone()
+            return row is not None
+
+    def record_comment_marker(
+        self, marker_key: str, repo_id: str, pr_number: int | None, head_sha: str, *, published: bool
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO comment_markers (marker_key, repo_id, pr_number, head_sha, published, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(marker_key) DO UPDATE SET published=excluded.published
+                """,
+                (marker_key, repo_id, pr_number, head_sha, 1 if published else 0, utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def get_autonomous_metrics(self, *, repo_id: str | None = None) -> Any:
+        from pr_sentinel.autonomous.models import AutonomousMetrics
+
+        runs = self.list_agent_runs(repo_id=repo_id, limit=500)
+        events = self.list_autonomous_events(repo_id=repo_id, limit=500)
+        recs = self.list_recommendations(repo_id=repo_id, limit=1000)
+        with self._lock:
+            fb_valid = int(
+                self._conn.execute("SELECT COUNT(*) FROM finding_feedback WHERE verdict='valid'").fetchone()[0]
+            )
+            fb_fp = int(
+                self._conn.execute("SELECT COUNT(*) FROM finding_feedback WHERE verdict='false_positive'").fetchone()[0]
+            )
+        total_fb = fb_valid + fb_fp
+        durations = [r.duration_ms for r in runs if r.duration_ms > 0]
+        tasks_ok = sum(sum(1 for t in r.tasks if t.status == "SUCCEEDED") for r in runs)
+        tasks_fail = sum(sum(1 for t in r.tasks if t.status == "FAILED") for r in runs)
+        return AutonomousMetrics(
+            workflows_total=len(runs),
+            workflows_completed=sum(1 for r in runs if r.status == "COMPLETED"),
+            workflows_partial=sum(1 for r in runs if r.status == "PARTIAL"),
+            workflows_failed=sum(1 for r in runs if r.status == "FAILED"),
+            tasks_succeeded=tasks_ok,
+            tasks_failed=tasks_fail,
+            avg_duration_ms=round(sum(durations) / len(durations), 1) if durations else 0.0,
+            total_tokens_in=sum(r.tokens_in for r in runs),
+            total_tokens_out=sum(r.tokens_out for r in runs),
+            total_estimated_cost_usd=round(sum(r.estimated_cost_usd for r in runs), 6),
+            total_retries=sum(r.retry_count for r in runs),
+            new_regressions=sum(len(r.regression.newly_introduced) for r in runs),
+            open_recommendations=len(recs),
+            webhook_events_processed=len(events),
+            feedback_valid=fb_valid,
+            feedback_false_positive=fb_fp,
+            precision_estimate_pct=round((fb_valid / total_fb) * 100.0, 1) if total_fb else None,
+        )

@@ -66,7 +66,22 @@ Build outputs directly into `src/pr_sentinel/server/static/` (gitignored).
 .\.venv\Scripts\python.exe -m pr_sentinel.cli.main serve --host 127.0.0.1 --port 8000
 ```
 
-CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`, `fix apply` (requires `--approve`), `memory list|delete|convention`, and `autofix` (`generate`, `validate`, `preview`, `apply --yes`, `reject`, `list`, `metrics`).
+CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`, `fix apply` (requires `--approve`), `memory list|delete|convention`, `autofix` (`generate`, `validate`, `preview`, `apply --yes`, `reject`, `list`, `metrics`), and `autonomous` (`index`, `search`, `run`, `metrics`, `events`, `recommendations`, `workflows`).
+
+## Phase 5 — Autonomous Repository Intelligence
+- **Monitoring & idempotent webhooks (`src/pr_sentinel/autonomous/monitor.py`):** Handles GitHub `pull_request` (`opened`, `synchronize`, `force_push`, `closed`, `merged`, `reopened`), `push` (dependency manifest changes), and `workflow_run` failures with HMAC verification, delivery-ID deduplication, opt-in `ScheduledMonitorLoop`, and idempotent PR comment markers (`auto_publish_comments=false` dry-run default).
+- **Repository intelligence engine (`indexer.py`):** Incremental SHA-256 indexing into SQLite v6 (`repo_index_files`, `repo_index_symbols`, `repo_index_edges`); extracts Python AST symbols/complexity/FastAPI routes/Pydantic+SQL models, JS/TS functions/Express routes/imports, conventions, manifests, and git log history; dependency graph/cycle/coupling and transitive change-impact analysis; hybrid TF-IDF cosine code search.
+- **Specialized multi-agent system (`agents.py`):** `CoordinatorAgent` with `heapq` priority queue, bounded `ThreadPoolExecutor`, shared `RepoContextBundle`, `ModelRouter` (fast vs reasoning routing + cost/token tracking), retries with backoff+jitter, timeouts, and cancellation coordinating `SecurityAgent`, `ReviewAgent`, `ArchitectureAgent`, `TestingAgent`, and `FixAgent` (never auto-applies).
+- **Regression, recommendations & prioritization (`regression.py`, `recommendations.py`, `prioritization.py`):** Separates `newly_introduced` risks from `persisting_debt` and `resolved` items; emits evidence-backed recommendations across missing tests, complexity, dependencies, error handling, performance, architecture, security, and recurring CI failures; ranks findings `P0`–`P3` with owner-customizable rules.
+- **Observability, API & dashboard:** Adds `/api/v1/autonomous/*` endpoints and the **Autonomous Intel** screen (`web/src/AutonomousPanel.tsx`).
+
+```powershell
+$env:PYTHONPATH = "src"
+py -m pr_sentinel.cli.main autonomous index --repo-path . --repo-id local/pr-sentinel
+py -m pr_sentinel.cli.main autonomous search --repo-id local/pr-sentinel --query "webhook hmac"
+py -m pr_sentinel.cli.main autonomous run --repo-path . --base main --head HEAD --model-provider mock --no-fixes
+py -m pr_sentinel.cli.main autonomous metrics
+```
 
 ## Phase 4 — Intelligent Auto-Fix Engine
 - **Detection & multi-language fix generation (`src/pr_sentinel/autofix/`):** Extends existing `ReviewFinding` categories (`missing_tests`, `configuration`) and generates structured patches (root cause, rationale, risk estimate, affected files, unified & side-by-side diff, SHA-256 hashes) via configurable `ModelProvider` adapters (`mock` deterministic offline rules, `ollama`, opt-in `openai_compat`).
@@ -135,8 +150,8 @@ New API routes: `/api/v1/jobs` (create, get state, cancel), `/api/v1/runs/{run_i
 
 ## Repository Map
 
-- **Application:** `src/pr_sentinel/` (`core/`, `autofix/`, `agents/`, `ci/`, `performance/`, `intelligence/`, `security/`, `providers/git/`, `providers/llm/`, `storage/`, `exporters/`, `server/`, `cli/`)
-- **Web UI (13 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Auto-Fix Engine, Security Results, Agent Intelligence, Fixes & Regressions, Model Config, Self-Hosting)
+- **Application:** `src/pr_sentinel/` (`core/`, `autofix/`, `autonomous/`, `agents/`, `ci/`, `performance/`, `intelligence/`, `security/`, `providers/git/`, `providers/llm/`, `storage/`, `exporters/`, `server/`, `cli/`)
+- **Web UI (14 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Auto-Fix Engine, Autonomous Intel, Security Results, Agent Intelligence, Fixes & Regressions, Model Config, Self-Hosting)
 - **Schemas, CI & Ops:** `schemas/`, `.github/workflows/`, `scripts/dev.ps1`, `Dockerfile`, `docker-compose.yml` *(Docker files not yet built/tested locally)*
 - **Tests & Benchmarks:** `tests/` (architecture boundaries, unit, contract, security, integration/E2E), `benchmarks/` (`fixtures.py`, `runner.py`)
 - **Shared Records & Gates:** `PROJECT_STATE.md`, `TASK_BOARD.md`, `DECISIONS.md`, `RESEARCH_LOG.md`, `SETUP-STAGE-GATE.md`, `CREATION-STAGE-GATE.md`, `manifest.json`
@@ -159,4 +174,5 @@ New API routes: `/api/v1/jobs` (create, get state, cancel), `/api/v1/runs/{run_i
 - **No proven real-LLM accuracy or max PR size yet:** Synthetic mock pipeline ran up to `50,000` lines in `4.2752s`, which measures CPU pipeline overhead **only** — real-LLM quality and latency benchmarks are `NOT RUN` (`BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`).
 - **Optional tools absent on reference dev host:** `tree_sitter` (2 existing unit tests fail without it), `mypy`, `coverage`, `shellcheck`, `ollama`, `gitleaks`, `osv-scanner`, `opengrep`, and `docker` were not installed during Phase 4 local verification.
 - **Auto-Fix mock vs real LLM:** Offline tests exercise deterministic rewrite rules in `MockModelProvider` (`yaml.load`, `shell=True`, `verify=False`, `== None`, bare `except:`, `eval`, JS `var`/`==`); general-purpose semantic fixes require a real configured model (`ollama` or `openai_compat`). No live GitHub/GitLab/Bitbucket tests or remote GitHub Actions runs were executed on this branch.
+- **Phase 5 indexing & multi-agent notes:** Semantic search currently uses a local SQLite TF-IDF cosine index (zero external daemon/cost); dense vector embeddings / `pgvector` are future plug-in options. Offline tests use deterministic `MockModelProvider` routing (fast vs reasoning names) rather than live commercial/Ollama LLM calls. GitHub live webhook delivery and remote Actions statuses were not run on this host.
 - **Security detection is never complete:** Neither deterministic rules nor AI review can guarantee zero missed vulnerabilities. Do not post secrets or real credentials to public issues — see `SECURITY.md`.

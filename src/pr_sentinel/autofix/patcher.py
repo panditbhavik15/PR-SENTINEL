@@ -26,6 +26,7 @@ _EXT_LANG: dict[str, str] = {
     ".rs": "rust",
     ".java": "java",
     ".sh": "shell",
+    ".sql": "sql",
     ".toml": "toml",
 }
 

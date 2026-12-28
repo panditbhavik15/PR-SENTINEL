@@ -109,3 +109,9 @@ class PatchValidationError(AutoFixError):
     """Generated patch failed syntax, lint, type, test, or security validation."""
 
     code = "PATCH_VALIDATION_ERROR"
+
+
+class AutonomousError(SentinelError):
+    """Autonomous monitoring, indexing, or multi-agent workflow failure."""
+
+    code = "AUTONOMOUS_ERROR"

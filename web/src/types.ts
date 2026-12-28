@@ -7,6 +7,7 @@ export type Screen =
   | 'files'
   | 'findings'
   | 'autofix'
+  | 'autonomous'
   | 'security'
   | 'agents'
   | 'fixes'
@@ -414,4 +415,151 @@ export interface AutoFixMetrics {
   total_tokens_out: number;
   total_estimated_cost_usd: number;
   cache_hits: number;
+}
+
+export interface RepoIndexSnapshot {
+  repo_id: string;
+  total_files: number;
+  indexed_files: number;
+  skipped_unchanged: number;
+  removed_files: number;
+  languages: Record<string, number>;
+  directories: string[];
+  total_symbols: number;
+  dependency_edges: number;
+  endpoints: { file_path: string; method: string; path: string; handler: string; line: number }[];
+  models: { file_path: string; name: string; kind: string; line: number; fields: string[] }[];
+  test_files: string[];
+  dependency_manifests: string[];
+  conventions: Record<string, unknown>;
+}
+
+export interface SearchHit {
+  file_path: string;
+  language: string;
+  score: number;
+  matched_symbols: string[];
+  snippet: string;
+}
+
+export interface PrioritizedFinding {
+  finding: {
+    finding_id: string;
+    file_path: string;
+    line_start: number;
+    category: string;
+    severity: string;
+    title: string;
+  };
+  fingerprint: string;
+  priority_score: number;
+  priority_tier: 'P0' | 'P1' | 'P2' | 'P3';
+  status: 'new' | 'persisting_debt';
+  score_breakdown: Record<string, number>;
+}
+
+export interface AutonomousRecommendation {
+  rec_id: string;
+  workflow_id: string;
+  repo_id: string;
+  category: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+  priority_score: number;
+  title: string;
+  rationale: string;
+  evidence: string;
+  affected_files: string[];
+  suggested_action: string;
+  source_agent: string;
+  created_at: string;
+}
+
+export interface AgentTaskRecord {
+  task_id: string;
+  agent_role: string;
+  priority: number;
+  status: string;
+  model_provider: string;
+  model_name: string;
+  attempts: number;
+  duration_ms: number;
+  tokens_in: number;
+  tokens_out: number;
+  estimated_cost_usd: number;
+  error_detail: string;
+  summary: Record<string, unknown>;
+}
+
+export interface AgentEventLog {
+  log_id: string;
+  agent_role: string;
+  level: string;
+  message: string;
+  created_at: string;
+}
+
+export interface AutonomousWorkflowResult {
+  workflow_id: string;
+  repo_id: string;
+  event_type: string;
+  status: string;
+  pr_number: number | null;
+  base_sha: string;
+  head_sha: string;
+  prioritized_findings: PrioritizedFinding[];
+  regression: {
+    previous_sha: string;
+    current_sha: string;
+    newly_introduced: PrioritizedFinding[];
+    persisting_debt: PrioritizedFinding[];
+    resolved_fingerprints: string[];
+    fix_regressions: { fix_id: string; finding_id: string; new_failures: string }[];
+    tests_executed: boolean;
+    tests_passed: boolean | null;
+    test_summary: string;
+  };
+  recommendations: AutonomousRecommendation[];
+  candidate_fix_ids: string[];
+  tasks: AgentTaskRecord[];
+  logs: AgentEventLog[];
+  injection_signals_count: number;
+  duration_ms: number;
+  tokens_in: number;
+  tokens_out: number;
+  estimated_cost_usd: number;
+  retry_count: number;
+  failed_tasks: number;
+  started_at: string;
+  disclaimer: string;
+}
+
+export interface AutonomousEventRow {
+  event_id: string;
+  provider: string;
+  repo_id: string;
+  event_type: string;
+  pr_number: number | null;
+  forced: number;
+  status: string;
+  received_at: string;
+}
+
+export interface AutonomousMetrics {
+  workflows_total: number;
+  workflows_completed: number;
+  workflows_partial: number;
+  workflows_failed: number;
+  tasks_succeeded: number;
+  tasks_failed: number;
+  avg_duration_ms: number;
+  total_tokens_in: number;
+  total_tokens_out: number;
+  total_estimated_cost_usd: number;
+  total_retries: number;
+  new_regressions: number;
+  open_recommendations: number;
+  webhook_events_processed: number;
+  feedback_valid: number;
+  feedback_false_positive: number;
+  precision_estimate_pct: number | null;
 }

@@ -1,13 +1,19 @@
 import type {
   AutoFixMetrics,
+  AutonomousEventRow,
+  AutonomousMetrics,
+  AutonomousRecommendation,
+  AutonomousWorkflowResult,
   FixAuditEntry,
   FixProposal,
   JobSnapshot,
   ReadyStatus,
   ReviewMemoryEntry,
+  RepoIndexSnapshot,
   ReviewResult,
   RunSummary,
   SafeConfig,
+  SearchHit,
 } from './types';
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -122,5 +128,40 @@ export const api = {
     fetchJson<FixProposal>(`/api/v1/fixes/${encodeURIComponent(fixId)}/regenerate`, {
       method: 'POST',
       body: JSON.stringify({ workspace_path, feedback, model_provider }),
+    }),
+  autonomousMetrics: (repoId = '') =>
+    fetchJson<AutonomousMetrics>(`/api/v1/autonomous/metrics${repoId ? `?repo_id=${encodeURIComponent(repoId)}` : ''}`),
+  autonomousWorkflows: (repoId = '') =>
+    fetchJson<{ count: number; workflows: AutonomousWorkflowResult[] }>(
+      `/api/v1/autonomous/workflows${repoId ? `?repo_id=${encodeURIComponent(repoId)}` : ''}`
+    ),
+  autonomousRecommendations: (repoId = '') =>
+    fetchJson<{ count: number; recommendations: AutonomousRecommendation[] }>(
+      `/api/v1/autonomous/recommendations${repoId ? `?repo_id=${encodeURIComponent(repoId)}` : ''}`
+    ),
+  autonomousEvents: (repoId = '') =>
+    fetchJson<{ count: number; events: AutonomousEventRow[] }>(
+      `/api/v1/autonomous/events${repoId ? `?repo_id=${encodeURIComponent(repoId)}` : ''}`
+    ),
+  indexRepository: (repo_id: string, workspace_path: string) =>
+    fetchJson<RepoIndexSnapshot>('/api/v1/autonomous/index', {
+      method: 'POST',
+      body: JSON.stringify({ repo_id, workspace_path }),
+    }),
+  searchRepository: (repoId: string, q: string) =>
+    fetchJson<{ repo_id: string; query: string; hits: SearchHit[] }>(
+      `/api/v1/autonomous/index/${encodeURIComponent(repoId)}/search?q=${encodeURIComponent(q)}`
+    ),
+  runAutonomousWorkflow: (body: {
+    repo_id: string;
+    local_repo_path: string;
+    base_ref?: string;
+    head_ref?: string;
+    model_provider?: string;
+    generate_fixes?: boolean;
+  }) =>
+    fetchJson<AutonomousWorkflowResult>('/api/v1/autonomous/workflows/run', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 };

@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Brain,
+  Bot,
   CheckCircle2,
   Cpu,
   FileCode2,
@@ -18,6 +19,7 @@ import {
 import { api } from './api';
 import { AgentsPanel, FixesPanel } from './IntelligencePanels';
 import { AutoFixPanel } from './AutoFixPanel';
+import { AutonomousPanel } from './AutonomousPanel';
 import type { ProvenanceLabel, ReadyStatus, ReviewResult, RunSummary, SafeConfig, Screen } from './types';
 
 const NAV_ITEMS: { id: Screen; label: string; icon: typeof Home }[] = [
@@ -29,6 +31,7 @@ const NAV_ITEMS: { id: Screen; label: string; icon: typeof Home }[] = [
   { id: 'files', label: 'File Status Ledger', icon: CheckCircle2 },
   { id: 'findings', label: 'Findings', icon: AlertTriangle },
   { id: 'autofix', label: 'Auto-Fix Engine', icon: Wrench },
+  { id: 'autonomous', label: 'Autonomous Intel', icon: Bot },
   { id: 'security', label: 'Security Results', icon: ShieldAlert },
   { id: 'agents', label: 'Agent Intelligence', icon: Brain },
   { id: 'fixes', label: 'Fixes & Regressions', icon: Wrench },
@@ -670,6 +673,15 @@ pr-sentinel serve --host 127.0.0.1 --port 8088`}
         {screen === 'autofix' && (
           <AutoFixPanel
             activeRun={activeRun}
+            workspacePath={repoPath}
+            modelProvider={modelOverride}
+            onNotice={setNotice}
+            onError={setError}
+          />
+        )}
+
+        {screen === 'autonomous' && (
+          <AutonomousPanel
             workspacePath={repoPath}
             modelProvider={modelOverride}
             onNotice={setNotice}

@@ -457,6 +457,100 @@ def _cmd_autofix(args: argparse.Namespace, cfg: SentinelConfig) -> int:
         store.close()
 
 
+def _cmd_autonomous(args: argparse.Namespace, cfg: SentinelConfig) -> int:
+    import uuid
+
+    from pr_sentinel.autonomous.agents import CoordinatorAgent
+    from pr_sentinel.autonomous.indexer import RepositoryIntelligenceEngine
+    from pr_sentinel.autonomous.models import RepoEvent, RepoEventType
+
+    store = SQLiteCheckpointStore(cfg.db_path)
+    try:
+        act = args.autonomous_command
+        if act == "index":
+            idx = RepositoryIntelligenceEngine(
+                store,
+                max_files=cfg.autonomous.max_index_files,
+                max_file_bytes=cfg.autonomous.max_index_file_bytes,
+            )
+            ws = Path(args.repo_path).resolve()
+            snap = idx.index_repository(args.repo_id or ws.name, ws)
+            print(json.dumps(snap.model_dump(mode="json"), indent=2))
+            return 0
+        if act == "search":
+            idx = RepositoryIntelligenceEngine(store)
+            hits = idx.search(args.repo_id, args.query, top_k=args.top_k)
+            print(json.dumps([h.model_dump(mode="json") for h in hits], indent=2))
+            return 0
+        if act == "metrics":
+            print(json.dumps(store.get_autonomous_metrics(repo_id=args.repo_id or None).model_dump(mode="json"), indent=2))
+            return 0
+        if act == "events":
+            print(json.dumps(store.list_autonomous_events(repo_id=args.repo_id or None, limit=args.limit), indent=2))
+            return 0
+        if act == "recommendations":
+            recs = store.list_recommendations(repo_id=args.repo_id or None, severity=args.severity or None)
+            print(json.dumps([r.model_dump(mode="json") for r in recs], indent=2))
+            return 0
+        if act == "workflows":
+            wfs = store.list_agent_runs(repo_id=args.repo_id or None)
+            print(json.dumps([w.model_dump(mode="json") for w in wfs], indent=2))
+            return 0
+        if act == "run":
+            adapter = LocalGitAdapter()
+            if args.patch:
+                target = ReviewTarget(repo_ref=args.repo_id or Path(args.patch).stem, patch_file=Path(args.patch).resolve())
+                ws = None
+                repo_id = args.repo_id or Path(args.patch).stem
+            else:
+                ws = Path(args.repo_path).resolve()
+                repo_id = args.repo_id or ws.name
+                target = ReviewTarget(repo_ref=repo_id, local_path=ws, base_ref=args.base, head_ref=args.head)
+            diff = adapter.fetch_diff(target)
+            event = RepoEvent(
+                event_id="cli-" + uuid.uuid4().hex[:12],
+                provider="local",
+                repo_id=repo_id,
+                event_type=RepoEventType.MANUAL_SCAN,
+                base_ref=args.base,
+                head_ref=args.head,
+                before_sha=diff.change.base_sha,
+                after_sha=diff.change.head_sha,
+                summary=f"CLI autonomous scan on {repo_id}",
+            )
+            store.save_autonomous_event(event, status="PROCESSED")
+            model = _select_model(cfg, args.model_provider, args.model)
+            coord = CoordinatorAgent(
+                store=store,
+                fast_provider=model,
+                reasoning_provider=model,
+                autonomous_config=cfg.autonomous,
+                limits=cfg.limits,
+                policy=cfg.policy,
+                autofix_config=cfg.autofix,
+                offline=cfg.offline,
+            )
+            res = coord.execute_workflow(
+                event=event,
+                diff=diff,
+                workspace=ws,
+                generate_fixes=not args.no_fixes,
+                run_regression_tests=args.run_tests,
+            )
+            rendered = res.model_dump_json(indent=2)
+            if args.out:
+                out_p = Path(args.out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(rendered, encoding="utf-8")
+                print(f"Wrote autonomous workflow report to {out_p} (workflow_id={res.workflow_id}, status={res.status})")
+            else:
+                print(rendered)
+            return 0 if res.status in ("COMPLETED", "PARTIAL") else 2
+        return 1
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pr-sentinel", description="PR Sentinel AI Code Review CLI")
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML configuration file")
@@ -597,6 +691,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_af_lst.add_argument("--status", default="")
     p_af_met = af_sub.add_parser("metrics", help="Show auto-fix KPI metrics")
     p_af_met.add_argument("--run-id", default="")
+
+    p_au = sub.add_parser("autonomous", help="Phase 5 Autonomous Repository Intelligence commands")
+    au_sub = p_au.add_subparsers(dest="autonomous_command", required=True)
+    p_au_idx = au_sub.add_parser("index", help="Incrementally index a local repository")
+    p_au_idx.add_argument("--repo-path", default=".")
+    p_au_idx.add_argument("--repo-id", default="")
+    p_au_srch = au_sub.add_parser("search", help="Hybrid semantic code search over indexed repo")
+    p_au_srch.add_argument("--repo-id", required=True)
+    p_au_srch.add_argument("--query", required=True)
+    p_au_srch.add_argument("--top-k", type=int, default=8)
+    p_au_run = au_sub.add_parser("run", help="Run the multi-agent autonomous workflow")
+    p_au_run.add_argument("--repo-path", default=".")
+    p_au_run.add_argument("--repo-id", default="")
+    p_au_run.add_argument("--patch", default="")
+    p_au_run.add_argument("--base", default="main")
+    p_au_run.add_argument("--head", default="HEAD")
+    p_au_run.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default=None)
+    p_au_run.add_argument("--model", default=None)
+    p_au_run.add_argument("--no-fixes", action="store_true")
+    p_au_run.add_argument("--run-tests", action="store_true")
+    p_au_run.add_argument("--out", default="")
+    p_au_met = au_sub.add_parser("metrics", help="Show autonomous agent metrics")
+    p_au_met.add_argument("--repo-id", default="")
+    p_au_ev = au_sub.add_parser("events", help="List autonomous webhook/scan events")
+    p_au_ev.add_argument("--repo-id", default="")
+    p_au_ev.add_argument("--limit", type=int, default=50)
+    p_au_rec = au_sub.add_parser("recommendations", help="List autonomous recommendations")
+    p_au_rec.add_argument("--repo-id", default="")
+    p_au_rec.add_argument("--severity", default="")
+    p_au_wf = au_sub.add_parser("workflows", help="List autonomous workflow runs")
+    p_au_wf.add_argument("--repo-id", default="")
     return parser
 
 
@@ -628,6 +753,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_serve(args, cfg)
         if args.command == "autofix":
             return _cmd_autofix(args, cfg)
+        if args.command == "autonomous":
+            return _cmd_autonomous(args, cfg)
         parser.error(f"unknown command: {args.command}")
         return 1
     except SentinelError as exc:

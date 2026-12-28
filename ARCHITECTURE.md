@@ -133,6 +133,20 @@ The Auto-Fix Engine sits outside `core/` so hexagonal boundaries remain clean (`
 
 **Storage migration v2 (`src/pr_sentinel/storage/migrations.py`):** Adds `fix_proposals`, `fix_audit_log`, and `fix_cache` tables guarded by `threading.RLock()` in `SQLiteCheckpointStore`.
 
+### 6. Phase 5 Autonomous Repository Intelligence (`src/pr_sentinel/autonomous/`)
+
+Sits cleanly outside `core/` and reuses `ReviewEngine`, `AutoFixEngine`, `GitHubAdapter` HMAC checks, `prompt_guard`, and `SQLiteCheckpointStore` (all SQLite operations locked with `threading.RLock()` for safe multi-agent concurrency):
+
+- `models.py` — events, indexed files/symbols/endpoints/models, change-impact, prioritized findings (`P0`–`P3`), recommendations, regression report, task/log/metrics records.
+- `indexer.py` — incremental SHA-256 repository indexer, Python AST + JS/TS/SQL/manifest extractors, dependency graph/cycle/coupling analyzer, transitive change-impact analysis, and SQLite TF-IDF hybrid search (chosen for zero daemon cost and reproducible offline execution).
+- `prioritization.py` — explainable configurable weighted scoring (`severity`, `exploitability`, `business_multiplier`, `change_size`, `regression_probability`, `confidence_evidence`, owner rules).
+- `regression.py` — content fingerprinting comparing against `issue_history` (`newly_introduced` vs `persisting_debt` vs `resolved`), Auto-Fix regression cross-check, and optional sandboxed test re-run.
+- `recommendations.py` — evidence-backed recommendations across missing tests, complexity refactors, changed/vulnerable deps, error handling, performance, architecture, security, and recurring CI failures.
+- `agents.py` — `CoordinatorAgent` with `heapq` priority queue, bounded `ThreadPoolExecutor`, shared immutable `RepoContextBundle`, `ModelRouter` (fast vs reasoning routing + cost/token accounting), retries with backoff+jitter, cancellation, and 5 specialized agents (`SecurityAgent`, `ReviewAgent`, `ArchitectureAgent`, `TestingAgent`, `FixAgent`).
+- `monitor.py` — HMAC-verified idempotent GitHub webhook handler, force-push/merged/closed/reopened/dependency/workflow classification, opt-in `ScheduledMonitorLoop`, and idempotent PR comment marker publisher (dry-run by default).
+
+**Storage migration v3:** Adds `repo_index_files`, `repo_index_symbols`, `repo_index_edges`, `autonomous_events`, `agent_runs`, `agent_tasks`, `agent_events`, `issue_history`, `autonomous_recommendations`, and `comment_markers`.
+
 ---
 
 ## Part 2 — HERO Team Architecture (Preserved Verbatim from SCALE + HERO v1.0)
