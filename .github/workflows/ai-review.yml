@@ -66,7 +66,12 @@ jobs:
             --out pr-sentinel-report.md
           )
           if [ "$SAME_REPO" = "true" ]; then
-            ARGS+=(--publish --publish-status)
+            ARGS+=(--publish)
+            if pr-sentinel review --help | grep -q -- "--publish-status"; then
+              ARGS+=(--publish-status)
+            else
+              echo "Trusted base revision does not support --publish-status yet; posting the review comment only."
+            fi
           else
             echo "Fork PR detected: running offline review without secrets or write permissions."
           fi
