@@ -69,6 +69,8 @@ FindingCategory = Literal[
     "error_handling",
     "api_misuse",
     "regression",
+    "architecture",
+    "test_quality",
     "cross_file",
     "maintainability",
     "security",
@@ -81,6 +83,25 @@ IngestionMode = Literal["api", "git_clone", "local_git", "patch_file"]
 SymbolKind = Literal["function", "method", "class", "interface", "export", "import", "other"]
 ScannerStatus = Literal["SCANNED", "SKIPPED", "FAILED", "NOT_INSTALLED", "DEGRADED", "NOT_APPLICABLE"]
 RunStatus = Literal["PENDING", "RUNNING", "COMPLETED", "PARTIAL", "FAILED", "CANCELLED"]
+
+
+class FindingStatus(StrEnum):
+    """Evidence-backed verification status. Only deterministic verification can CONFIRM."""
+
+    CONFIRMED = "CONFIRMED"
+    LIKELY = "LIKELY"
+    NEEDS_VALIDATION = "NEEDS_VALIDATION"
+    FALSE_POSITIVE = "FALSE_POSITIVE"
+
+
+class ReviewAgentName(StrEnum):
+    """Specialized review agents in the Phase 2 autonomous engine."""
+
+    SECURITY = "security"
+    BUG_DETECTION = "bug_detection"
+    ARCHITECTURE = "architecture"
+    PERFORMANCE = "performance"
+    TEST_QUALITY = "test_quality"
 
 
 def utc_now_iso() -> str:
@@ -296,8 +317,18 @@ class RelatedLocation(BaseModel):
     role: str = "related"
 
 
+class AgentOpinion(BaseModel):
+    """One review agent's opinion about a finding cluster."""
+
+    agent: str
+    severity: Severity
+    confidence_label: ConfidenceLabel
+    confidence_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    note: str = ""
+
+
 class ReviewFinding(BaseModel):
-    """Canonical finding schema (DEC-017 provenance; uncalibrated confidence)."""
+    """Canonical evidence-backed finding schema with multi-agent consensus metadata."""
 
     finding_id: str
     category: FindingCategory
@@ -321,6 +352,17 @@ class ReviewFinding(BaseModel):
     cwe_id: str | None = None
     merged_count: int = Field(default=1, ge=1)
     ai_enrichment: str | None = None
+    # Phase 2 evidence and consensus fields.
+    agent: str = "core"
+    agents: list[str] = Field(default_factory=list)
+    agent_opinions: list[AgentOpinion] = Field(default_factory=list)
+    status: FindingStatus = FindingStatus.LIKELY
+    confidence_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    root_cause: str = ""
+    impact: str = ""
+    validation_method: str = ""
+    related_tests: list[str] = Field(default_factory=list)
+    consensus_note: str = ""
 
     @model_validator(mode="after")
     def _validate_range_and_provenance(self) -> ReviewFinding:
@@ -328,6 +370,13 @@ class ReviewFinding(BaseModel):
             raise ValueError(f"line_end ({self.line_end}) must be >= line_start ({self.line_start})")
         if self.provenance == ProvenanceLabel.CONFIRMED_SCANNER_FINDING and not self.source_tools:
             raise ValueError("CONFIRMED_SCANNER_FINDING must record at least one source tool")
+        if self.status == FindingStatus.CONFIRMED and self.provenance != ProvenanceLabel.CONFIRMED_SCANNER_FINDING:
+            raise ValueError("CONFIRMED requires deterministic scanner verification, not AI-only output")
+        if self.status == FindingStatus.CONFIRMED and self.verification_state not in (
+            VerificationState.VERIFIED,
+            VerificationState.SCANNER_VERIFIED,
+        ):
+            raise ValueError("CONFIRMED requires VERIFIED or SCANNER_VERIFIED verification_state")
         return self
 
 
@@ -413,6 +462,138 @@ class ResourceMetrics(BaseModel):
     duplicates_merged: int = 0
     evidence_rejected: int = 0
     circuit_breaker_tripped: bool = False
+    estimated_cost_usd: float = 0.0
+
+
+class AgentTimelineEvent(BaseModel):
+    """Ordered execution timeline event emitted by an agent or orchestrator."""
+
+    timestamp: str = Field(default_factory=utc_now_iso)
+    stage: str
+    detail: str = ""
+    agent: str | None = None
+    batch_id: str | None = None
+    duration_ms: int | None = None
+
+
+class AgentExecutionRecord(BaseModel):
+    """Per-agent execution summary, usage, and timeline."""
+
+    agent: str
+    status: Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"] = "PENDING"
+    batches_total: int = 0
+    batches_completed: int = 0
+    findings_raw: int = 0
+    findings_retained: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    latency_ms: int = 0
+    started_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+    error: str = ""
+    timeline: list[AgentTimelineEvent] = Field(default_factory=list)
+
+
+class InvestigationEvidence(BaseModel):
+    """One piece of code, call-site, or test evidence in a root-cause report."""
+
+    kind: Literal["code_context", "enclosing_function", "call_site", "related_test", "diff_hunk"]
+    file_path: str
+    line_start: int = 1
+    line_end: int = 1
+    excerpt: str = ""
+    relation: str = ""
+
+
+class RootCauseInvestigation(BaseModel):
+    """Bounded, evidence-backed root-cause investigation for one finding."""
+
+    investigation_id: str
+    finding_id: str
+    status: Literal["VALIDATED", "PARTIAL", "INCONCLUSIVE"] = "INCONCLUSIVE"
+    title: str
+    root_cause: str = ""
+    impact: str = ""
+    conclusion: str = ""
+    evidence: list[InvestigationEvidence] = Field(default_factory=list)
+    trace_steps: list[str] = Field(default_factory=list)
+    related_tests: list[str] = Field(default_factory=list)
+    callers: list[str] = Field(default_factory=list)
+    depth_used: int = 0
+    tokens_used: int = 0
+    token_budget: int = 0
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class FixProposal(BaseModel):
+    """Safe AI-generated fix proposal with isolated validation and human approval gate."""
+
+    proposal_id: str
+    finding_id: str
+    file_path: str
+    status: Literal["PROPOSED", "VALIDATED", "TESTS_PASSED", "TESTS_FAILED", "REJECTED", "APPLIED", "NO_CHANGE"] = "PROPOSED"
+    explanation: str = ""
+    unified_diff: str = ""
+    new_content: str | None = None
+    base_sha256: str = ""
+    test_command: list[str] = Field(default_factory=list)
+    test_status: Literal["NOT_RUN", "PASSED", "FAILED", "SKIPPED"] = "NOT_RUN"
+    test_output: str = ""
+    regression_check: Literal["NOT_RUN", "PASSED", "FAILED", "SKIPPED"] = "NOT_RUN"
+    dry_run: bool = True
+    requires_approval: bool = True
+    approved_by: str | None = None
+    approved_at: str | None = None
+    applied_at: str | None = None
+    validation_error: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class RegressionIssue(BaseModel):
+    """One deterministic regression risk detected against history, security, APIs, or tests."""
+
+    issue_id: str
+    kind: Literal["reintroduced_bug", "removed_security_check", "api_contract_change", "test_invalidation", "behavior_break"]
+    severity: Severity
+    file_path: str
+    line_start: int = 1
+    line_end: int = 1
+    title: str
+    description: str = ""
+    evidence_snippet: str = ""
+    related_tests: list[str] = Field(default_factory=list)
+    fingerprint: str = ""
+    status: FindingStatus = FindingStatus.NEEDS_VALIDATION
+    confidence_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class RegressionAnalysis(BaseModel):
+    """Summary of intelligent regression analysis for a review run."""
+
+    summary: str = ""
+    risk_level: Literal["none", "low", "medium", "high"] = "none"
+    issues: list[RegressionIssue] = Field(default_factory=list)
+    checks_run: dict[str, int] = Field(default_factory=dict)
+    related_tests: list[str] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ReviewMemoryEntry(BaseModel):
+    """Repository-scoped review memory record. No secrets or full PR content."""
+
+    memory_id: str
+    repo_key: str
+    kind: Literal["finding", "accepted_fix", "rejected_suggestion", "false_positive", "history", "convention"]
+    fingerprint: str = ""
+    file_path: str | None = None
+    category: str | None = None
+    title: str = ""
+    summary: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    source_run_id: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    expires_at: str | None = None
 
 
 class ReviewResult(BaseModel):
@@ -436,6 +617,13 @@ class ReviewResult(BaseModel):
     scanner_executions: list[ScannerExecutionRecord] = Field(default_factory=list)
     metrics: ResourceMetrics = Field(default_factory=ResourceMetrics)
     warnings: list[str] = Field(default_factory=list)
+    risk_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    severity_distribution: dict[str, int] = Field(default_factory=dict)
+    agent_runs: list[AgentExecutionRecord] = Field(default_factory=list)
+    investigations: list[RootCauseInvestigation] = Field(default_factory=list)
+    fix_proposals: list[FixProposal] = Field(default_factory=list)
+    regression_analysis: RegressionAnalysis | None = None
+    memory_applied: list[str] = Field(default_factory=list)
     security_disclaimer: str = (
         "Neither deterministic scanners nor AI code review guarantee complete vulnerability detection. "
         "Model confidence labels are uncalibrated ranking heuristics, not statistical probabilities."

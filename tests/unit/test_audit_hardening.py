@@ -67,7 +67,7 @@ def test_second_run_same_diff_and_migration_upgrade(tmp_path: Path) -> None:
         first = ReviewEngine(model_provider=MockModelProvider(), checkpoint_store=store).review(diff)
         second = ReviewEngine(model_provider=MockModelProvider(), checkpoint_store=store).review(diff)
         assert first.run_id != second.run_id
-        assert store.schema_version == 2
+        assert store.schema_version == 3
         assert store.get_result(first.run_id) is not None
         assert store.get_result(second.run_id) is not None
     finally:
@@ -91,7 +91,7 @@ def test_second_run_same_diff_and_migration_upgrade(tmp_path: Path) -> None:
     conn.close()
     upgraded = SQLiteCheckpointStore(legacy_db)
     try:
-        assert upgraded.schema_version == 2
+        assert upgraded.schema_version == 3
         assert [r["run_id"] for r in upgraded.list_runs()] == ["legacy-1"]
     finally:
         upgraded.close()

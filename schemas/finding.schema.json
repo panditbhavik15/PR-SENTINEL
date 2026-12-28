@@ -52,6 +52,15 @@
     "source_tools": { "type": "array", "items": { "type": "string" } },
     "rule_id": { "type": ["string", "null"] },
     "cwe_id": { "type": ["string", "null"] },
-    "merged_count": { "type": "integer", "minimum": 1 }
+    "merged_count": { "type": "integer", "minimum": 1 },
+    "agent": { "type": "string" },
+    "agents": { "type": "array", "items": { "type": "string" } },
+    "status": { "type": "string", "enum": ["CONFIRMED", "LIKELY", "NEEDS_VALIDATION", "FALSE_POSITIVE"] },
+    "confidence_score": { "type": "number", "minimum": 0, "maximum": 1 },
+    "root_cause": { "type": "string" },
+    "impact": { "type": "string" },
+    "validation_method": { "type": "string" },
+    "related_tests": { "type": "array", "items": { "type": "string" } },
+    "consensus_note": { "type": "string" }
   }
 }

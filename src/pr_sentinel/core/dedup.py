@@ -87,5 +87,19 @@ def deduplicate_findings(findings: list[ReviewFinding]) -> tuple[list[ReviewFind
             matched_anchor.suggested_remediation = candidate.suggested_remediation
         if not matched_anchor.cwe_id and candidate.cwe_id:
             matched_anchor.cwe_id = candidate.cwe_id
+        for agent_name in [candidate.agent, *candidate.agents]:
+            if agent_name and agent_name not in matched_anchor.agents:
+                matched_anchor.agents.append(agent_name)
+        for opinion in candidate.agent_opinions:
+            if not any(existing.agent == opinion.agent for existing in matched_anchor.agent_opinions):
+                matched_anchor.agent_opinions.append(opinion)
+        for test_path in candidate.related_tests:
+            if test_path not in matched_anchor.related_tests:
+                matched_anchor.related_tests.append(test_path)
+        for field_name in ("root_cause", "impact", "validation_method", "consensus_note"):
+            if not getattr(matched_anchor, field_name) and getattr(candidate, field_name):
+                setattr(matched_anchor, field_name, getattr(candidate, field_name))
+        if matched_anchor.agent == "core" and candidate.agent != "core":
+            matched_anchor.agent = candidate.agent
 
     return merged, merged_count

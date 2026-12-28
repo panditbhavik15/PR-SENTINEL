@@ -13,7 +13,14 @@ from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
 
-from pr_sentinel.config import LimitsConfig, ReviewPolicyConfig
+from pr_sentinel.agents.base import CancellationToken, ProgressCallback
+from pr_sentinel.agents.consensus import apply_consensus, calculate_risk_score, severity_distribution
+from pr_sentinel.agents.fixes import generate_fix_proposals
+from pr_sentinel.agents.investigation import investigate_findings
+from pr_sentinel.agents.memory import MemoryContext, load_memory_context, memory_repo_key, record_run_memory
+from pr_sentinel.agents.orchestrator import AgentOrchestrator
+from pr_sentinel.agents.regression import analyze_regressions
+from pr_sentinel.config import LimitsConfig, ReviewIntelligenceConfig, ReviewPolicyConfig
 from pr_sentinel.core.batcher import build_review_batches
 from pr_sentinel.core.classifier import classify_file
 from pr_sentinel.core.dedup import deduplicate_findings
@@ -21,17 +28,21 @@ from pr_sentinel.core.evidence import validate_findings_evidence
 from pr_sentinel.core.grouping import group_related_files
 from pr_sentinel.core.ledger import FileStatusLedger
 from pr_sentinel.core.models import (
+    AgentExecutionRecord,
     BatchExecutionRecord,
     FileDiff,
     FileStatus,
     FileStatusEntry,
+    FixProposal,
     NormalizedDiff,
     ProvenanceLabel,
+    RegressionAnalysis,
     RejectedFinding,
     ResourceMetrics,
     ReviewBatch,
     ReviewFinding,
     ReviewResult,
+    RootCauseInvestigation,
     RunStatus,
     VerificationState,
     utc_now_iso,
@@ -217,6 +228,9 @@ class ReviewEngine:
         offline: bool = True,
         retention_days: int = 30,
         sleep_fn: Any = _sleep_backoff,
+        intelligence: ReviewIntelligenceConfig | None = None,
+        cancel_token: CancellationToken | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> None:
         self.model_provider = model_provider
         self.limits = limits or LimitsConfig()
@@ -226,7 +240,17 @@ class ReviewEngine:
         self.offline = offline
         self.retention_days = retention_days
         self._sleep_fn = sleep_fn
+        self.intelligence = intelligence or ReviewIntelligenceConfig(enabled=False)
+        self.cancel_token = cancel_token or CancellationToken()
+        self._progress = progress_callback
 
+    def _emit(self, stage: str, pct: float, detail: str, **extra: Any) -> None:
+        if self._progress is None:
+            return
+        try:
+            self._progress({"stage": stage, "percent": round(pct, 1), "detail": detail, **extra})
+        except Exception:
+            logger.debug("progress callback failed", exc_info=True)
     def review(
         self,
         normalized_diff: NormalizedDiff,
@@ -254,6 +278,8 @@ class ReviewEngine:
         )
         warnings = list(normalized_diff.warnings)
         metrics = ResourceMetrics()
+        cancelled = False
+        self._emit("initializing", 0.0, f"starting review {actual_run_id}")
 
         if self.checkpoint_store is not None:
             self.checkpoint_store.init_run(
@@ -302,6 +328,7 @@ class ReviewEngine:
 
         if self.checkpoint_store is not None:
             self.checkpoint_store.save_file_statuses(actual_run_id, ledger.entries())
+        self._emit("classified", 8.0, f"classified {len(normalized_diff.files)} changed file(s)")
 
         # Step 6–8: Tree-sitter CST parsing + lightweight import/symbol dependency graph.
         parsed_files: dict[str, ParsedFileResult] = {}
@@ -348,6 +375,7 @@ class ReviewEngine:
             timeout_s=self.limits.scanner_timeout_s,
         )
         warnings.extend(scanner_warnings)
+        self._emit("scanners_done", 25.0, f"ran security scanners; {len(scanner_findings)} finding(s)")
         overall_scanner_ok = any(r.status == "SCANNED" for r in scanner_records)
         for entry in ledger.entries():
             if entry.classification.value == "binary":
@@ -369,6 +397,22 @@ class ReviewEngine:
         injection_signals_seen: list[str] = []
 
         metrics.batches_total = len(batches)
+        memory_store: Any = self.checkpoint_store
+        repo_key = memory_repo_key(normalized_diff.change.provider, normalized_diff.change.repo.display_name)
+        memory_ctx = MemoryContext()
+        if self.intelligence.enabled and self.intelligence.memory_enabled and memory_store is not None:
+            memory_ctx = load_memory_context(memory_store, repo_key)
+        orchestrator: AgentOrchestrator | None = None
+        if self.intelligence.enabled and not scanners_only:
+            orchestrator = AgentOrchestrator(
+                model_provider=self.model_provider,
+                intelligence=self.intelligence,
+                limits=self.limits,
+                sleep_fn=self._sleep_fn,
+                cancel_token=self.cancel_token,
+                progress_callback=self._progress,
+            )
+            orchestrator.set_batch_total(len(batches))
         if scanners_only:
             for fpath in eligible_paths:
                 ledger.mark_excluded(fpath, "scanners_only_mode", "LLM review skipped via --scanners-only")
@@ -377,6 +421,11 @@ class ReviewEngine:
                 for fpath in batch.file_paths:
                     if fpath in diffs_by_path and ledger.get(fpath) is not None:
                         ledger.add_batch(fpath, batch.batch_id)
+
+                if self.cancel_token.is_cancelled():
+                    cancelled = True
+                    warnings.append("review cancelled by request before remaining batches ran")
+                    break
 
                 # Wall-clock run timeout check (leave remaining files PENDING -> partial=True).
                 if time.monotonic() - t_start > self.limits.run_timeout_s:
@@ -401,6 +450,67 @@ class ReviewEngine:
                         file_batch_outcomes.setdefault(fpath, []).append("ok")
                     continue
 
+                if orchestrator is not None:
+                    user_payload, signals = build_isolated_user_payload(
+                        normalized_diff.change, batch, extra_untrusted=memory_ctx.prompt_text()
+                    )
+                    if signals:
+                        injection_signals_seen.extend(signals)
+                    outcome = orchestrator.review_batch(
+                        batch,
+                        user_payload,
+                        deadline=t_start + self.limits.run_timeout_s,
+                        injection_signals=signals,
+                    )
+                    raw_ai_findings.extend(outcome.findings)
+                    rejected_findings.extend(outcome.rejected)
+                    for f in outcome.findings:
+                        batch_id_by_finding[f.finding_id] = batch.batch_id
+                    metrics.inference_time_s += outcome.inference_time_s
+                    metrics.retries_total += outcome.retries_total
+                    metrics.tokens_estimated = metrics.tokens_estimated or outcome.tokens_estimated
+                    warnings.extend(outcome.warnings)
+                    record = outcome.record
+                    if record is not None:
+                        metrics.tokens_in += record.tokens_in
+                        metrics.tokens_out += record.tokens_out
+                    if outcome.cancelled:
+                        cancelled = True
+                        warnings.append("review cancelled by request during agent batch")
+                        for fpath in batch.file_paths:
+                            file_batch_outcomes.setdefault(fpath, []).append("fail:cancelled")
+                        if self.checkpoint_store is not None and record is not None:
+                            self.checkpoint_store.save_batch_result(actual_run_id, record, outcome.findings)
+                        break
+                    if outcome.succeeded:
+                        metrics.batches_succeeded += 1
+                        consecutive_failures = 0
+                        for fpath in batch.file_paths:
+                            file_batch_outcomes.setdefault(fpath, []).append("ok")
+                    else:
+                        metrics.batches_failed += 1
+                        err_code = (record.error_code if record is not None else None) or "AGENT_ERROR"
+                        err_detail = (record.error_detail if record is not None else None) or ""
+                        consecutive_failures += 1
+                        for fpath in batch.file_paths:
+                            file_batch_outcomes.setdefault(fpath, []).append(f"fail:{err_code}")
+                        warnings.append(f"{batch.batch_id} failed ({err_code}): {err_detail}")
+                        if consecutive_failures >= self.limits.circuit_breaker_threshold:
+                            breaker_tripped = True
+                            metrics.circuit_breaker_tripped = True
+                            warnings.append(
+                                f"Circuit breaker tripped after {consecutive_failures} consecutive failures; "
+                                "remaining files left PENDING for --resume."
+                            )
+                    if self.checkpoint_store is not None and record is not None:
+                        self.checkpoint_store.save_batch_result(actual_run_id, record, outcome.findings)
+                    self._emit(
+                        "batch_done",
+                        30.0 + 30.0 * min(1.0, metrics.batches_succeeded / max(1, len(batches))),
+                        f"batch {batch.batch_id} complete",
+                        batch_id=batch.batch_id,
+                    )
+                    continue
                 user_payload, signals = build_isolated_user_payload(normalized_diff.change, batch)
                 if signals:
                     injection_signals_seen.extend(signals)
@@ -517,16 +627,31 @@ class ReviewEngine:
                 else:
                     ledger.mark_reviewed(fpath)
 
+        if self.cancel_token.is_cancelled():
+            cancelled = True
+            if not any("cancel" in w.lower() for w in warnings):
+                warnings.append("review cancelled by request")
         if injection_signals_seen:
             warnings.append(
                 f"Detected {len(injection_signals_seen)} prompt-injection-like pattern(s) inside untrusted content "
                 "(isolated inside delimiters; deterministic scanners unaffected)."
             )
 
-        # Step 13: Deduplicate & fuse scanner + AI findings (scanner provenance wins!).
+        # Step 13: Regression analysis & deduplication/fusion of scanner + AI findings.
         combined_raw = [*scanner_findings, *raw_ai_findings]
+        regression_analysis: RegressionAnalysis | None = None
+        if self.intelligence.enabled:
+            regression_analysis, regression_candidates = analyze_regressions(
+                normalized_diff,
+                parsed_files=parsed_files,
+                graph=graph,
+                workspace=workspace,
+                memory=memory_ctx,
+            )
+            combined_raw.extend(regression_candidates)
         deduped, dup_merged = deduplicate_findings(combined_raw)
         metrics.duplicates_merged = dup_merged
+        self._emit("consensus", 62.0, f"merged {len(combined_raw)} raw finding(s)")
 
         # Step 14: Deterministic evidence & line-location validation.
         verified, ev_rejected = validate_findings_evidence(
@@ -536,6 +661,10 @@ class ReviewEngine:
             include_context_lines=self.policy.include_context_lines,
         )
         rejected_findings.extend(ev_rejected)
+        verified = apply_consensus(
+            verified,
+            known_false_positives=memory_ctx.known_false_positives if self.intelligence.enabled else None,
+        )
 
         # Step 15: Rank, suppress, redact secrets & strip dangerous markdown.
         ranked, suppressed = rank_and_filter_findings(
@@ -554,6 +683,66 @@ class ReviewEngine:
             finding.evidence_snippet = redact_secrets(finding.evidence_snippet)
             finding.why_it_matters = sanitize_outbound_markdown(finding.why_it_matters)
             finding.suggested_remediation = sanitize_outbound_markdown(finding.suggested_remediation)
+            if not finding.root_cause:
+                finding.root_cause = finding.description[:2_000]
+            else:
+                finding.root_cause = sanitize_outbound_markdown(finding.root_cause)
+            if not finding.impact:
+                finding.impact = finding.why_it_matters[:2_000]
+            else:
+                finding.impact = sanitize_outbound_markdown(finding.impact)
+            if not finding.validation_method:
+                finding.validation_method = (
+                    "Review the cited evidence in context and run related tests; confidence is not a runtime proof."
+                )
+            else:
+                finding.validation_method = sanitize_outbound_markdown(finding.validation_method)
+            if not finding.agents:
+                finding.agents = [finding.agent]
+
+        # Phase 2: bounded root-cause investigation and dry-run fix proposals.
+        investigations: list[RootCauseInvestigation] = []
+        fix_proposals: list[FixProposal] = []
+        if self.intelligence.enabled and not cancelled and not self.cancel_token.is_cancelled():
+            self._emit("investigation", 72.0, "investigating root causes")
+            investigations = investigate_findings(
+                ranked,
+                diffs_by_path=diffs_by_path,
+                parsed_files=parsed_files,
+                graph=graph,
+                workspace=workspace,
+                max_depth=self.intelligence.investigation_max_depth,
+                max_findings=self.intelligence.investigation_max_findings,
+                token_budget=self.intelligence.investigation_token_budget,
+            )
+            if self.intelligence.fix_generation_enabled and not scanners_only:
+                self._emit("fixes", 86.0, "generating safe fix proposals")
+                fix_proposals = generate_fix_proposals(
+                    ranked,
+                    model_provider=self.model_provider,
+                    diffs_by_path=diffs_by_path,
+                    workspace=workspace,
+                    graph=graph,
+                    max_proposals=self.intelligence.fix_max_proposals,
+                    test_timeout_s=self.intelligence.fix_test_timeout_s,
+                    copy_max_bytes=self.intelligence.fix_isolated_copy_max_bytes,
+                    provider_timeout_s=self.limits.provider_timeout_s,
+                    dry_run=True,
+                    cancel_token=self.cancel_token,
+                )
+        agent_runs: list[AgentExecutionRecord] = orchestrator.finalize_records(ranked) if orchestrator else []
+        risk_score = calculate_risk_score(ranked)
+        severity_counts = severity_distribution(ranked)
+        intel = self.intelligence
+        metrics.estimated_cost_usd = round(
+            (metrics.tokens_in / 1000.0) * intel.input_cost_per_1k_usd
+            + (metrics.tokens_out / 1000.0) * intel.output_cost_per_1k_usd,
+            6,
+        )
+        if cancelled:
+            self._emit("cancelled", 100.0, "review cancelled")
+        else:
+            self._emit("finalizing", 95.0, "finalizing review result")
 
         # Step 16–18: Enforce invariant, summarize completeness, persist & return.
         ledger.assert_invariant({f.file_path for f in normalized_diff.files})
@@ -565,6 +754,9 @@ class ReviewEngine:
             status = "PARTIAL" if (completeness.reviewed_files > 0 or completeness.excluded_files > 0 or scanner_findings) else "FAILED"
         else:
             status = "COMPLETED"
+        if cancelled:
+            status = "CANCELLED"
+            partial = True
 
         metrics.wall_time_s = round(time.monotonic() - t_start, 4)
         metrics.inference_time_s = round(metrics.inference_time_s, 4)
@@ -588,6 +780,17 @@ class ReviewEngine:
             scanner_executions=scanner_records,
             metrics=metrics,
             warnings=warnings,
+            risk_score=risk_score,
+            severity_distribution=severity_counts,
+            agent_runs=agent_runs,
+            investigations=investigations,
+            fix_proposals=fix_proposals,
+            regression_analysis=regression_analysis,
+            memory_applied=(
+                memory_ctx.applied_memory_ids
+                if self.intelligence.enabled and self.intelligence.memory_enabled
+                else []
+            ),
             started_at=started_at,
             finished_at=utc_now_iso(),
             metadata={
@@ -595,8 +798,29 @@ class ReviewEngine:
                 "change_groups": len(groups),
                 "contract_digests": len(digests),
                 "injection_signals_count": len(injection_signals_seen),
+                "multi_agent_enabled": self.intelligence.enabled,
+                "investigations": len(investigations),
+                "fix_proposals": len(fix_proposals),
+                "regression_issues": len(regression_analysis.issues) if regression_analysis else 0,
+                "memory_records_applied": len(memory_ctx.applied_memory_ids),
             },
         )
         if self.checkpoint_store is not None:
             self.checkpoint_store.save_final_result(result)
+        if (
+            self.intelligence.enabled
+            and self.intelligence.memory_enabled
+            and memory_store is not None
+            and not cancelled
+        ):
+            try:
+                record_run_memory(
+                    memory_store,
+                    result,
+                    repo_key=repo_key,
+                    ttl_days=self.intelligence.memory_ttl_days,
+                )
+            except Exception:
+                logger.warning("failed to record repository review memory")
+        self._emit("done", 100.0, f"review {result.run_id} finished with status {result.status}", run_id=result.run_id)
         return result

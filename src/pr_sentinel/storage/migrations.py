@@ -145,6 +145,31 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             ON review_runs(idempotency_key);
         """,
     ),
+    (
+        3,
+        """
+        ALTER TABLE review_runs ADD COLUMN risk_score REAL NOT NULL DEFAULT 0;
+
+        CREATE TABLE IF NOT EXISTS review_memory (
+            memory_id TEXT PRIMARY KEY,
+            repo_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            fingerprint TEXT NOT NULL DEFAULT '',
+            file_path TEXT,
+            category TEXT,
+            title TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            source_run_id TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_memory_repo_kind
+            ON review_memory(repo_key, kind, created_at);
+        CREATE INDEX IF NOT EXISTS idx_review_memory_expires
+            ON review_memory(expires_at);
+        """,
+    ),
 )
 
 

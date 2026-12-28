@@ -2,7 +2,7 @@
 
 > **Open-source, self-hostable, local-first AI code review platform** — built with **SCALE + HERO v1.0**.
 >
-> **Current status:** **`Stage C — CREATION COMPLETE (CONDITIONAL PASS)`**, plus a security and reliability audit (`38/38` tests, `81%` coverage, ruff and mypy clean). Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers, hybrid security layer, Git adapters, CLI, FastAPI server, and 10-screen React UI are implemented and tested locally (`38/38` tests, `81%` coverage). **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, and Docker image builds are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md`.
+> **Current status:** **`Stage C — CREATION COMPLETE`**, hardened by a security/reliability audit and extended with the **Phase 2 Autonomous Review Intelligence Engine** (`49/49` tests, `83%` coverage, ruff and mypy clean). Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers, hybrid security layer, Git adapters, CLI, FastAPI server, Phase 2 agents/fixes/memory/regressions/jobs, and 12-screen React UI are implemented and tested locally. **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, and Docker image builds are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md`.
 
 ## Core Differentiators
 1. **Intelligent large PR review (zero silent skips):** Explicit per-file status ledger (`REVIEWED`, `EXCLUDED` with reason, `FAILED` with reason, `PENDING`), Tree-sitter AST parsing (`Python`, `JS`, `TS`, `TSX` + fallback), import/test-pair/shared-symbol graph, context-aware batching, cross-file analysis, explicit limits, and SQLite WAL resumable checkpoints.
@@ -12,6 +12,7 @@
    - `AI_SUGGESTED_FINDING`
    - `REQUIRES_MANUAL_VERIFICATION`
    Exports JSON, Markdown, GitLab Code Climate, and **OASIS SARIF 2.1.0**.
+4. **Autonomous review intelligence (Phase 2):** five specialized review agents (`security`, `bug_detection`, `architecture`, `performance`, `test_quality`) with a consensus engine that deduplicates findings and resolves conflicting severities; evidence-backed findings with `CONFIRMED` / `LIKELY` / `NEEDS_VALIDATION` / `FALSE_POSITIVE` statuses; bounded root-cause investigations; dry-run AI fix proposals validated in isolated copies and applied only after human approval; repository-scoped, expiring review memory; deterministic regression analysis; bounded parallel orchestration with retries, timeouts, progress, and cancellation; and dashboard panels for agents, evidence, patches, regressions, memory, timeline, tokens, and model cost.
 
 ## Git Platform Adapter Status (Honest Verification Matrix)
 
@@ -39,7 +40,7 @@ Copy-Item .env.example .env
 ```
 Reports Python version, Tree-sitter availability, local Ollama reachability, and installed scanner binaries (`gitleaks`, `osv-scanner`, `opengrep`).
 
-### 3. Build the 10-Screen Web UI (optional — served directly by FastAPI)
+### 3. Build the 12-Screen Web UI (optional — served directly by FastAPI)
 Requires Node.js + npm (tested on Node `v24.14.1`):
 
 ```powershell
@@ -62,7 +63,13 @@ Build outputs directly into `src/pr_sentinel/server/static/` (gitignored).
 .\.venv\Scripts\python.exe -m pr_sentinel.cli.main serve --host 127.0.0.1 --port 8000
 ```
 
-CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`.
+CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`, `doctor`, `bench`, `serve`, `fix apply` (requires `--approve`), and `memory list|delete|convention`.
+
+Phase 2 flags: `review --no-multi-agent`, `--no-fixes`, `--no-memory`. Example safe fix flow:
+```powershell
+pr-sentinel review --provider local --repo-path . --model-provider ollama --format json --out review.json
+pr-sentinel fix apply <run_id> <proposal_id> --repo-path . --approve
+```
 
 ### 5. Run Verification Checks
 ```powershell
@@ -79,10 +86,15 @@ Configure via `.env` (see `.env.example`). The CLI and server load `.env` from t
 - `ollama` — local inference (default target `qwen2.5-coder:7b`; on CPU-only `16 GB` RAM hosts, keep models to 3B–7B quantized — `RS-015`/`RS-023`).
 - `openai_compat` — opt-in OpenAI-compatible HTTP endpoint (BYOK or local vLLM/LM Studio; egress guard disabled only when explicitly opted in).
 
+### Phase 2 Configuration
+Environment variables: `PR_SENTINEL_MULTI_AGENT`, `PR_SENTINEL_REVIEW_AGENTS` (comma-separated agent names), `PR_SENTINEL_MAX_PARALLEL_AGENTS`, `PR_SENTINEL_AGENT_TIMEOUT_S`, `PR_SENTINEL_INVESTIGATION_MAX_DEPTH`, `PR_SENTINEL_INVESTIGATION_MAX_FINDINGS`, `PR_SENTINEL_INVESTIGATION_TOKEN_BUDGET`, `PR_SENTINEL_FIX_GENERATION`, `PR_SENTINEL_FIX_MAX_PROPOSALS`, `PR_SENTINEL_FIX_TEST_TIMEOUT_S`, `PR_SENTINEL_MEMORY_ENABLED`, `PR_SENTINEL_MEMORY_TTL_DAYS`, `PR_SENTINEL_INPUT_COST_PER_1K_USD`, `PR_SENTINEL_OUTPUT_COST_PER_1K_USD`.
+
+New API routes: `/api/v1/jobs` (create, get state, cancel), `/api/v1/runs/{run_id}/intelligence`, `/api/v1/runs/{run_id}/fixes/{proposal_id}/apply` (approval required), and `/api/v1/memory` (scoped list/delete/conventions).
+
 ## Repository Map
 
 - **Application:** `src/pr_sentinel/` (`core/`, `intelligence/`, `security/`, `providers/git/`, `providers/llm/`, `storage/`, `exporters/`, `server/`, `cli/`)
-- **Web UI (10 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Security Results, Model Config, Self-Hosting)
+- **Web UI (12 views):** `web/` (Landing, Setup, Git Connections, Review Overview, PR Review Detail, File Status Ledger, Findings, Security Results, Agent Intelligence, Fixes & Regressions, Model Config, Self-Hosting)
 - **Schemas & Ops:** `schemas/`, `scripts/dev.ps1`, `Dockerfile`, `docker-compose.yml` *(Docker files not yet built/tested locally)*
 - **Tests & Benchmarks:** `tests/` (architecture boundaries, unit, contract, security, integration/E2E), `benchmarks/` (`fixtures.py`, `runner.py`)
 - **Shared Records & Gates:** `PROJECT_STATE.md`, `TASK_BOARD.md`, `DECISIONS.md`, `RESEARCH_LOG.md`, `SETUP-STAGE-GATE.md`, `CREATION-STAGE-GATE.md`, `manifest.json`
@@ -91,9 +103,10 @@ Configure via `.env` (see `.env.example`). The CLI and server load `.env` from t
 
 ## Honest Limitations (Read Before Deploying)
 - **Not production-certified:** Local MVP verified via automated tests and deterministic mock fixtures only.
-- **No autofix yet:** Reviews report findings and suggested remediation text; the system does not edit files or apply patches.
-- **Webhooks validate only:** GitHub/GitLab/Bitbucket webhook routes verify signatures, reject malformed/oversized payloads, and deduplicate deliveries. They do **not** enqueue or start reviews yet; trigger runs with `POST /api/v1/runs` or the CLI.
-- **No queue or cancellation:** `POST /api/v1/runs` runs synchronously with provider/run timeouts; there is no background queue or cancel endpoint.
+- **Safe fixes need human approval:** Fix proposals are dry-run artifacts. The engine validates workspace paths, runs only discovered related Python tests in a bounded temporary copy with a scrubbed environment, and never edits the original workspace until an explicit approval is sent to `POST /api/v1/runs/{run_id}/fixes/{proposal_id}/apply` or `pr-sentinel fix apply --approve`. It never pushes or merges pull requests.
+- **Webhooks validate only:** GitHub/GitLab/Bitbucket webhook routes verify signatures, limit body size, validate JSON objects, and deduplicate deliveries. They do **not** enqueue or start reviews yet; trigger runs with `POST /api/v1/runs`, `POST /api/v1/jobs`, or the CLI.
+- **Background jobs are in-process:** `POST /api/v1/jobs` adds progress and cooperative cancellation between batches/agents. Job state lives in memory and is lost on server restart; `POST /api/v1/runs` remains synchronous for compatibility.
+- **Repository memory is local and bounded:** Memory stores redacted titles, fingerprints, summaries, feedback, and approved-fix evidence per repository with TTL expiration and deletion controls. It does not store full PR content or credentials. Feedback memory needs a stored run.
 - **Server auth default:** Without `PR_SENTINEL_SERVER_API_TOKEN`, protected API routes accept only loopback clients. Set a token before binding a non-loopback host. Webhooks always fail closed without their configured secrets.
 - **Review once per run:** Each invocation stores its own `run_id`; equivalent inputs share a non-unique `idempotency_key` index. Re-running the same diff is supported.
 - **No proven real-LLM accuracy or max PR size yet:** Synthetic mock pipeline ran up to `50,000` lines in `4.2752s`, which measures CPU pipeline overhead **only** — real-LLM quality and latency benchmarks are `NOT RUN` (`BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`).

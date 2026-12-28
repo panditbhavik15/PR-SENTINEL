@@ -199,3 +199,45 @@ Use `BLOCKED` if a dependency, missing permission, missing input or tool limitat
 - **Untrusted data flow:** Diff and metadata text enter prompts only inside escaped `<untrusted_code>` delimiters after secret redaction. Model findings pass JSON Schema validation, evidence/path/line validation, deduplication, ranking, and output sanitization before export.
 - **Persistence:** SQLite WAL storage uses one serialized connection lock, versioned migrations (schema version 2 allows repeated runs for the same idempotency key), transactional final-result writes, and cascading cleanup with feedback deletion.
 - **Server:** FastAPI routes return one error envelope with redacted messages. Protected routes require a bearer token, or loopback-only clients when no token is set. Webhooks enforce signatures, body size, JSON shape, and delivery deduplication; they do not yet enqueue review jobs.
+
+## Phase 2 — Autonomous Review Intelligence
+
+```mermaid
+flowchart LR
+    PR[PR / diff] --> LEDGER[File ledger + Tree-sitter + graph]
+    LEDGER --> SCAN[Deterministic scanners]
+    LEDGER --> ORCH[Agent orchestrator: bounded parallelism, retries, timeout, cancel]
+    ORCH --> A1[Security Agent]
+    ORCH --> A2[Bug Detection Agent]
+    ORCH --> A3[Architecture Agent]
+    ORCH --> A4[Performance Agent]
+    ORCH --> A5[Test Quality Agent]
+    A1 --> CONS[Consensus + dedup + confidence/severity]
+    A2 --> CONS
+    A3 --> CONS
+    A4 --> CONS
+    A5 --> CONS
+    SCAN --> CONS
+    MEM[(Repository memory: SQLite, redacted, TTL)] --> ORCH
+    MEM --> CONS
+    MEM --> REG[Regression analysis: history, security checks, API, tests]
+    LEDGER --> REG
+    REG --> CONS
+    CONS --> EVID[Evidence validation]
+    EVID --> RANK[Rank + sanitize]
+    RANK --> INV[Root-cause investigation: bounded depth/tokens]
+    INV --> FIX[Safe fix generation: dry-run patch]
+    FIX --> ISO[Isolated temp copy + scrubbed env + related tests]
+    ISO --> APPROVAL{Human approval}
+    APPROVAL -->|approved| APPLY[Apply to workspace only]
+    APPROVAL -->|not approved| REPORT[Report only]
+    RANK --> REPORT[ReviewResult + dashboard/report]
+    REPORT --> MEM
+```
+
+Key boundaries:
+- `agents/` contains role prompts, strict model-output parsing, consensus, investigation, fix generation, regression analysis, memory helpers, and orchestration. `core/engine.py` remains provider-independent and calls these modules only through the existing `ModelProvider` protocol and checkpoint store.
+- Only deterministic scanner findings can get `CONFIRMED`. AI findings are `LIKELY` only after evidence validation, `NEEDS_VALIDATION` for manual/low-confidence items, and `FALSE_POSITIVE` when matched to repository feedback memory.
+- Fix proposals are generated from a redacted, delimiter-neutralized prompt; model output must match the finding ID and an existing workspace-relative path. The original workspace is never modified until explicit approval, and the file hash must still match the proposal baseline.
+- Memory is scoped by `provider:repo_ref` SQL keys, redacted before storage, expires by TTL, and can be deleted per record or per repository. It stores no secrets or full file content.
+- Background jobs and cancellation live in the local server process; review state is still persisted in SQLite.
