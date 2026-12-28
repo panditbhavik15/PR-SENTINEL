@@ -6,21 +6,22 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from pr_sentinel.core.models import FileDiff, ParseMode, SymbolInfo
+from pr_sentinel.core.models import FileDiff, ParseMode, SymbolInfo, SymbolKind
 
+_TsLanguage: Any = None
+_TsParser: Any = None
 try:
     import tree_sitter_javascript as _ts_js
     import tree_sitter_python as _ts_py
     import tree_sitter_typescript as _ts_ts
-    from tree_sitter import Language, Parser
+    from tree_sitter import Language as _TsLanguage
+    from tree_sitter import Parser as _TsParser
 
     _TS_AVAILABLE = True
 except ImportError:  # pragma: no cover - optional AST extra
-    Language = Any
-    Parser = Any
     _TS_AVAILABLE = False
 
-_SYMBOL_NODE_TYPES: dict[str, dict[str, str]] = {
+_SYMBOL_NODE_TYPES: dict[str, dict[str, SymbolKind]] = {
     "python": {
         "function_definition": "function",
         "class_definition": "class",
@@ -57,13 +58,13 @@ def _load_language(lang: str) -> Any | None:
     if not _TS_AVAILABLE:
         return None
     if lang == "python":
-        return Language(_ts_py.language())
+        return _TsLanguage(_ts_py.language())
     if lang == "javascript":
-        return Language(_ts_js.language())
+        return _TsLanguage(_ts_js.language())
     if lang == "typescript":
-        return Language(_ts_ts.language_typescript())
+        return _TsLanguage(_ts_ts.language_typescript())
     if lang == "tsx":
-        return Language(_ts_ts.language_tsx())
+        return _TsLanguage(_ts_ts.language_tsx())
     return None
 
 
@@ -114,6 +115,28 @@ def _extract_import_target(lang: str, node: Any, source_bytes: bytes) -> str:
     return ""
 
 
+def _reconstruct_source_from_hunks(file_diff: FileDiff) -> str:
+    """Rebuild a new-file view indexed by real new line numbers (gaps stay blank).
+
+    Concatenating hunk lines directly shifts symbol line numbers for multi-hunk diffs and
+    skips removed lines. Placing each added/context line at its actual `new_line` keeps
+    Tree-sitter coordinates aligned with the real file for evidence and batching.
+    """
+    max_line = 0
+    for hunk in file_diff.hunks:
+        for ln in hunk.lines:
+            if ln.kind in ("add", "context") and ln.new_line is not None:
+                max_line = max(max_line, ln.new_line)
+    if max_line <= 0:
+        return ""
+    lines = [""] * max_line
+    for hunk in file_diff.hunks:
+        for ln in hunk.lines:
+            if ln.kind in ("add", "context") and ln.new_line is not None and 1 <= ln.new_line <= max_line:
+                lines[ln.new_line - 1] = ln.content
+    return "\n".join(lines)
+
+
 def parse_file_intelligence(
     file_diff: FileDiff,
     *,
@@ -123,13 +146,7 @@ def parse_file_intelligence(
     """Parse supported languages using Tree-sitter CST; fall back safely otherwise."""
     source_text = file_diff.full_content
     if source_text is None:
-        # Synthesize minimal new-file text from diff hunks when full content unavailable.
-        reconstructed: list[str] = []
-        for h in file_diff.hunks:
-            for ln in h.lines:
-                if ln.kind in ("add", "context"):
-                    reconstructed.append(ln.content)
-        source_text = "\n".join(reconstructed)
+        source_text = _reconstruct_source_from_hunks(file_diff)
 
     source_bytes = source_text.encode("utf-8", errors="replace")
     if len(source_bytes) > ast_max_bytes:
@@ -150,7 +167,7 @@ def parse_file_intelligence(
         )
 
     start_t = time.monotonic()
-    parser = Parser(ts_lang)
+    parser = _TsParser(ts_lang)
     tree = parser.parse(source_bytes)
     elapsed = time.monotonic() - start_t
     if elapsed > parse_timeout_s:
@@ -211,7 +228,7 @@ def parse_file_intelligence(
                     excerpt = source_bytes[node.start_byte : min(node.end_byte, node.start_byte + 4_000)].decode(
                         "utf-8", errors="replace"
                     )
-                sym_kind = mapped
+                sym_kind: SymbolKind = mapped
                 if mapped == "function" and node.parent is not None and node.parent.type in ("block", "class_body"):
                     sym_kind = "method"
                 symbols.append(

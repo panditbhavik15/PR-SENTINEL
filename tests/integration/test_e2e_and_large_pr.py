@@ -133,10 +133,14 @@ def test_real_local_git_repo_cli_and_fastapi_e2e(tmp_path: Path, monkeypatch) ->
         rid = runs[0]["run_id"]
         assert client.get(f"/api/v1/runs/{rid}").status_code == 200
         assert client.get(f"/api/v1/runs/{rid}/files?status=EXCLUDED").json()["count"] == 1
-        assert client.get(f"/api/v1/runs/{rid}/findings").json()["count"] >= 1
+        findings = client.get(f"/api/v1/runs/{rid}/findings").json()["findings"]
+        assert len(findings) >= 1
         assert client.get(f"/api/v1/runs/{rid}/export?format=sarif").status_code == 200
-        fb = client.post(f"/api/v1/findings/f1/feedback?run_id={rid}", json={"verdict": "valid"})
+        finding_id = findings[0]["finding_id"]
+        fb = client.post(f"/api/v1/findings/{finding_id}/feedback?run_id={rid}", json={"verdict": "valid"})
         assert fb.status_code == 200
+        missing_fb = client.post(f"/api/v1/findings/does-not-exist/feedback?run_id={rid}", json={"verdict": "valid"})
+        assert missing_fb.status_code == 404
         assert client.delete(f"/api/v1/runs/{rid}").status_code == 200
         assert client.get(f"/api/v1/runs/{rid}").status_code == 404
     finally:

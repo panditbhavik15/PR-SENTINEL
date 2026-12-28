@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from pr_sentinel.core.models import FileDiff, ReviewFinding, ScannerExecutionRecord
+from pr_sentinel.core.redaction import redact_secrets
 from pr_sentinel.security.base import SecurityScannerAdapter
 from pr_sentinel.security.scanners import (
     GitleaksAdapter,
@@ -49,7 +50,23 @@ def run_security_scanners(
 
     target_paths = [d.file_path for d in diffs]
     for scanner in default_scanners() if scanners is None else scanners:
-        res = scanner.scan(workspace, target_paths, timeout_s=timeout_s)
+        try:
+            res = scanner.scan(workspace, target_paths, timeout_s=timeout_s)
+        except Exception as exc:  # one broken adapter must never crash the whole review
+            tool_name = getattr(scanner, "tool_name", type(scanner).__name__)
+            message = redact_secrets(str(exc))[:300]
+            records.append(
+                ScannerExecutionRecord(
+                    tool_name=str(tool_name),
+                    status="FAILED",
+                    error_summary=message,
+                )
+            )
+            warnings.append(
+                f"Security scanner {tool_name!r} status=FAILED: {message}. "
+                "Do NOT interpret zero findings from this scanner as a clean security bill."
+            )
+            continue
         all_findings.extend(res.findings)
         records.append(
             ScannerExecutionRecord(

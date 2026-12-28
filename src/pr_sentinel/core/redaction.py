@@ -48,3 +48,14 @@ def sanitize_outbound_markdown(text: str) -> str:
     sanitized = _MARKDOWN_IMAGE_RE.sub(r"[image removed: \1]", text)
     sanitized = _DANGEROUS_LINK_RE.sub(r"\1", sanitized)
     return redact_secrets(sanitized)
+
+
+def redact_value(value: object) -> object:
+    """Recursively redact secrets inside nested structured log/audit values."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {str(k): redact_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(item) for item in value]
+    return value

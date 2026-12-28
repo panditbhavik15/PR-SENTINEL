@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hmac
-from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -18,7 +17,15 @@ from pr_sentinel.errors import (
     ProviderRateLimitError,
 )
 from pr_sentinel.exporters.markdown import export_markdown
-from pr_sentinel.providers.git.base import AdapterStatus, ChangedFileEntry, PublishResult, ReviewTarget
+from pr_sentinel.providers.git.base import (
+    AdapterStatus,
+    ChangedFileEntry,
+    PublishResult,
+    ReviewTarget,
+    as_dict,
+    parse_json_list,
+    parse_json_object,
+)
 
 
 def verify_gitlab_webhook_token(header_token: str, expected_token: str) -> bool:
@@ -70,8 +77,9 @@ class GitLabAdapter:
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
             resp = client.get(url, headers=self._headers())
         self._check_response(resp)
-        doc: dict[str, Any] = resp.json()
-        diff_refs = doc.get("diff_refs") or {}
+        doc = parse_json_object(resp, "GitLab")
+        diff_refs = as_dict(doc.get("diff_refs"))
+        author = as_dict(doc.get("author"))
         return ChangeRequest(
             provider="gitlab",
             repo=RepositoryRef(provider="gitlab", repo_id=target.repo_ref, display_name=target.repo_ref),
@@ -79,7 +87,7 @@ class GitLabAdapter:
             number=target.pr_number,
             title=str(doc.get("title", "")),
             description=str(doc.get("description") or ""),
-            author=str((doc.get("author") or {}).get("username", "")),
+            author=str(author.get("username", "")),
             base_ref=str(doc.get("target_branch", target.base_ref)),
             head_ref=str(doc.get("source_branch", target.head_ref)),
             base_sha=str(diff_refs.get("base_sha", "")),
@@ -98,12 +106,21 @@ class GitLabAdapter:
                 url = f"{self.api_url}/projects/{proj}/merge_requests/{target.pr_number}/diffs"
                 resp = client.get(url, headers=self._headers(), params={"per_page": 100, "page": page})
                 self._check_response(resp)
-                batch = resp.json()
-                if not isinstance(batch, list) or not batch:
+                batch = parse_json_list(resp, "GitLab")
+                if not batch:
                     break
                 for item in batch:
-                    new_path = sanitize_repo_path(str(item.get("new_path", "")))
-                    old_path = sanitize_repo_path(str(item.get("old_path", "")))
+                    if not isinstance(item, dict):
+                        raise ProviderError("GitLab /diffs returned a non-object entry")
+                    raw_new = item.get("new_path")
+                    raw_old = item.get("old_path")
+                    raw_diff = item.get("diff")
+                    if not isinstance(raw_new, str) or not isinstance(raw_old, str):
+                        raise ProviderError("GitLab /diffs entry has invalid path fields")
+                    if raw_diff is not None and not isinstance(raw_diff, str):
+                        raise ProviderError("GitLab /diffs entry has an invalid diff field")
+                    new_path = sanitize_repo_path(raw_new)
+                    old_path = sanitize_repo_path(raw_old)
                     truncated = bool(item.get("too_large") or item.get("collapsed"))
                     if truncated:
                         raise ProviderLimitError(
@@ -115,13 +132,15 @@ class GitLabAdapter:
                             file_path=new_path or old_path,
                             old_path=old_path if old_path and old_path != new_path else None,
                             change_type=ct,
-                            patch=str(item.get("diff", "")),
+                            patch=raw_diff or "",
                             truncated=truncated,
                         )
                     )
                 if len(batch) < 100:
                     break
                 page += 1
+                if page > 100:
+                    raise ProviderLimitError("GitLab /diffs pagination exceeded 100 pages; use git clone fallback")
         return entries
 
     def fetch_diff(self, target: ReviewTarget) -> NormalizedDiff:
@@ -131,6 +150,9 @@ class GitLabAdapter:
         for f in files:
             old_p = f.old_path or f.file_path
             raw_parts.append(f"diff --git a/{old_p} b/{f.file_path}")
+            if f.change_type == "renamed" and f.old_path:
+                raw_parts.append(f"rename from {f.old_path}")
+                raw_parts.append(f"rename to {f.file_path}")
             raw_parts.append(f"--- a/{old_p}" if f.change_type != "added" else "--- /dev/null")
             raw_parts.append(f"+++ b/{f.file_path}" if f.change_type != "deleted" else "+++ /dev/null")
             if f.patch:
@@ -154,14 +176,40 @@ class GitLabAdapter:
         if target.pr_number is None:
             raise ProviderError("GitLabAdapter publish_review requires pr_number")
         proj = quote(target.repo_ref, safe="")
-        url = f"{self.api_url}/projects/{proj}/merge_requests/{target.pr_number}/notes"
+        notes_url = f"{self.api_url}/projects/{proj}/merge_requests/{target.pr_number}/notes"
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
-            resp = client.post(url, headers=self._headers(), json={"body": body})
-        self._check_response(resp)
+            match_id: int | None = None
+            for page in range(1, 21):
+                existing = client.get(
+                    notes_url, headers=self._headers(), params={"per_page": 100, "page": page}
+                )
+                self._check_response(existing)
+                notes = parse_json_list(existing, "GitLab")
+                for note in notes:
+                    if not isinstance(note, dict):
+                        raise ProviderError("GitLab notes response contained a non-object entry")
+                    if marker in str(note.get("body", "")):
+                        note_id = note.get("id")
+                        if isinstance(note_id, bool) or not isinstance(note_id, (int, str)):
+                            raise ProviderError("GitLab note entry is missing a valid id")
+                        match_id = int(note_id)
+                        break
+                if match_id is not None or len(notes) < 100:
+                    break
+            if match_id is not None:
+                resp = client.put(
+                    f"{notes_url}/{match_id}", headers=self._headers(), json={"body": body}
+                )
+            else:
+                resp = client.post(notes_url, headers=self._headers(), json={"body": body})
+            self._check_response(resp)
+            created = parse_json_object(resp, "GitLab")
+            if "id" not in created:
+                raise ProviderError("GitLab note response is missing an id")
         return PublishResult(
             published=True,
             dry_run=False,
             provider=self.name,
-            comment_ids=[str(resp.json().get("id", ""))],
+            comment_ids=[str(created["id"])],
             summary_markdown=body,
         )

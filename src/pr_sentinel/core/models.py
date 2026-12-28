@@ -77,6 +77,8 @@ FindingCategory = Literal[
 ]
 ChangeType = Literal["added", "modified", "deleted", "renamed", "copied", "binary"]
 ParseMode = Literal["tree_sitter", "text_fallback", "skipped"]
+IngestionMode = Literal["api", "git_clone", "local_git", "patch_file"]
+SymbolKind = Literal["function", "method", "class", "interface", "export", "import", "other"]
 ScannerStatus = Literal["SCANNED", "SKIPPED", "FAILED", "NOT_INSTALLED", "DEGRADED", "NOT_APPLICABLE"]
 RunStatus = Literal["PENDING", "RUNNING", "COMPLETED", "PARTIAL", "FAILED", "CANCELLED"]
 
@@ -191,7 +193,7 @@ class NormalizedDiff(BaseModel):
     change: ChangeRequest
     files: list[FileDiff] = Field(default_factory=list)
     diff_sha256: str = ""
-    ingestion_mode: Literal["api", "git_clone", "local_git", "patch_file"] = "local_git"
+    ingestion_mode: IngestionMode = "local_git"
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -225,7 +227,7 @@ class SymbolInfo(BaseModel):
     """AST/CST-extracted symbol metadata covering a file or changed span."""
 
     name: str
-    kind: Literal["function", "method", "class", "interface", "export", "import", "other"]
+    kind: SymbolKind
     line_start: int
     line_end: int
     signature: str = ""

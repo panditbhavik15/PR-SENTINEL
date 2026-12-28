@@ -29,10 +29,12 @@ def build_isolated_user_payload(change: ChangeRequest, batch: ReviewBatch) -> tu
     signals: list[str] = []
     safe_title = neutralize_delimiters(redact_secrets(change.title))
     safe_desc = neutralize_delimiters(redact_secrets(change.description[:2_000]))
+    safe_base = neutralize_delimiters(redact_secrets(change.base_ref))
+    safe_head = neutralize_delimiters(redact_secrets(change.head_ref))
     signals.extend(detect_prompt_injection_signals(change.title + "\n" + change.description))
 
     parts = [
-        f"REVIEW TARGET (metadata — UNTRUSTED TEXT): provider={change.provider} ref={change.base_ref}..{change.head_ref}",
+        f"REVIEW TARGET (metadata — UNTRUSTED TEXT): provider={change.provider} ref={safe_base}..{safe_head}",
         f"Title: {safe_title}",
         f"Description: {safe_desc}",
         f"Batch ID: {batch.batch_id} | Group: {batch.group_id} | Kind: {batch.batch_kind}",
@@ -49,7 +51,8 @@ def build_isolated_user_payload(change: ChangeRequest, batch: ReviewBatch) -> tu
         for sl in batch.files:
             signals.extend(detect_prompt_injection_signals(sl.content))
             if sl.split_total > 1:
-                parts.append(f"[Split slice {sl.split_part}/{sl.split_total} for {sl.file_path}]")
+                safe_path = neutralize_delimiters(redact_secrets(sl.file_path))
+                parts.append(f"[Split slice {sl.split_part}/{sl.split_total} for {safe_path}]")
             parts.append(neutralize_delimiters(redact_secrets(sl.content)))
 
     parts.append("</untrusted_code>")

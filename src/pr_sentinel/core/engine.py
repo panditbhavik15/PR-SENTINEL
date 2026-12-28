@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
+import re
 import time
 import uuid
 from pathlib import Path
@@ -59,6 +60,7 @@ from pr_sentinel.security.runner import run_security_scanners
 
 logger = logging.getLogger("pr_sentinel.engine")
 _BATCH_VALIDATOR = Draft202012Validator(FINDING_BATCH_SCHEMA)
+_CWE_RE = re.compile(r"^CWE-\d{1,5}$")
 
 
 class CheckpointStore(Protocol):
@@ -139,20 +141,25 @@ def _parse_model_findings(
                 if needs_manual
                 else ProvenanceLabel.AI_SUGGESTED_FINDING
             )
+            raw_path = str(raw["file_path"]).replace("\\", "/").strip()
+            if raw_path.startswith("./"):
+                raw_path = raw_path[2:]
+            raw_cwe = str(raw.get("cwe_id") or "").strip().upper()
+            cwe_id = raw_cwe if _CWE_RE.match(raw_cwe) else None
             finding = ReviewFinding(
                 finding_id=_finding_id(batch.batch_id, raw),
                 category=raw["category"],
                 title=sanitize_ai_text(str(raw["title"]))[:160],
-                description=sanitize_ai_text(str(raw["description"])),
-                file_path=str(raw["file_path"]).replace("\\", "/").lstrip("./"),
+                description=sanitize_ai_text(str(raw["description"]))[:4_000],
+                file_path=raw_path,
                 line_start=line_start,
                 line_end=line_end,
-                evidence_snippet=redact_secrets(str(raw["evidence_snippet"])),
-                why_it_matters=sanitize_ai_text(str(raw["why_it_matters"])),
+                evidence_snippet=redact_secrets(str(raw["evidence_snippet"]))[:4_000],
+                why_it_matters=sanitize_ai_text(str(raw["why_it_matters"]))[:2_000],
                 severity=raw["severity"],
                 confidence_label=raw["confidence_label"],
                 confidence_basis="llm_heuristic_uncalibrated",
-                suggested_remediation=sanitize_ai_text(str(raw.get("suggested_remediation", ""))),
+                suggested_remediation=sanitize_ai_text(str(raw.get("suggested_remediation", "")))[:4_000],
                 provenance=provenance,
                 verification_state=(
                     VerificationState.MANUAL_CHECK_NEEDED
@@ -160,7 +167,7 @@ def _parse_model_findings(
                     else VerificationState.VERIFIED
                 ),
                 source_tools=[f"llm:{batch.batch_kind}"],
-                cwe_id=raw.get("cwe_id") or None,
+                cwe_id=cwe_id,
             )
             findings.append(finding)
         except (KeyError, TypeError, ValueError) as exc:
@@ -179,10 +186,13 @@ def _parse_model_findings(
 
 def _peak_rss_mb() -> float | None:
     try:
-        import resource
+        import importlib
 
+        resource = importlib.import_module("resource")
+        getrusage = resource.getrusage
+        usage_self = resource.RUSAGE_SELF
         # ru_maxrss is KB on Linux, bytes on macOS.
-        rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        rss = float(getrusage(usage_self).ru_maxrss)
         return round(rss / 1024.0, 2)
     except Exception:
         return None

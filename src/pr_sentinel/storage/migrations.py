@@ -104,26 +104,71 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         );
         """,
     ),
+    (
+        2,
+        """
+        -- Idempotency keys identify equivalent review inputs, not unique row IDs.
+        -- Re-running the same diff under a new run_id must be allowed to be stored.
+        CREATE TABLE review_runs_v2 (
+            run_id TEXT PRIMARY KEY,
+            idempotency_key TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            repo_ref TEXT NOT NULL,
+            pr_number INTEGER,
+            base_sha TEXT NOT NULL,
+            head_sha TEXT NOT NULL,
+            diff_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            partial INTEGER NOT NULL DEFAULT 0,
+            model_provider TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            result_json TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            expires_at TEXT
+        );
+
+        INSERT INTO review_runs_v2 (
+            run_id, idempotency_key, provider, repo_ref, pr_number, base_sha, head_sha,
+            diff_sha256, status, partial, model_provider, model_name, result_json,
+            started_at, finished_at, expires_at
+        )
+        SELECT
+            run_id, idempotency_key, provider, repo_ref, pr_number, base_sha, head_sha,
+            diff_sha256, status, partial, model_provider, model_name, result_json,
+            started_at, finished_at, expires_at
+        FROM review_runs;
+
+        DROP TABLE review_runs;
+        ALTER TABLE review_runs_v2 RENAME TO review_runs;
+        CREATE INDEX IF NOT EXISTS idx_review_runs_idempotency_key
+            ON review_runs(idempotency_key);
+        """,
+    ),
 )
 
 
 def apply_migrations(conn: sqlite3.Connection) -> int:
     """Apply pending schema migrations idempotently and return the current schema version."""
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        """
-    )
-    row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
-    current = int(row[0]) if row else 0
-    for version, sql in MIGRATIONS:
-        if version > current:
-            conn.executescript(sql)
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
-            current = version
-    conn.commit()
+    # Foreign keys must be off while migration 2 rebuilds the parent table.
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            """
+        )
+        row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+        current = int(row[0]) if row else 0
+        for version, sql in MIGRATIONS:
+            if version > current:
+                conn.executescript(sql)
+                conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                current = version
+        conn.commit()
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
     return current

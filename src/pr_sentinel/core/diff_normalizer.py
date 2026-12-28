@@ -6,7 +6,15 @@ import hashlib
 import posixpath
 import re
 
-from pr_sentinel.core.models import ChangeRequest, ChangeType, DiffHunk, DiffLine, FileDiff, NormalizedDiff
+from pr_sentinel.core.models import (
+    ChangeRequest,
+    ChangeType,
+    DiffHunk,
+    DiffLine,
+    FileDiff,
+    IngestionMode,
+    NormalizedDiff,
+)
 from pr_sentinel.errors import DiffParseError, SecurityPolicyError
 
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
@@ -76,7 +84,9 @@ def sanitize_repo_path(raw_path: str) -> str:
     return normalized
 
 
-def parse_unified_diff(raw_diff: str, change: ChangeRequest, *, ingestion_mode: str = "local_git") -> NormalizedDiff:
+def parse_unified_diff(
+    raw_diff: str, change: ChangeRequest, *, ingestion_mode: IngestionMode = "local_git"
+) -> NormalizedDiff:
     """Parse standard unified diff text into a canonical `NormalizedDiff`.
 
     Rejects path traversal (`../`), absolute paths, and malformed NUL payloads.

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from pr_sentinel.errors import ConfigError, SecurityPolicyError
 
@@ -140,6 +141,17 @@ class SentinelConfig(BaseModel):
             raise ValueError("model_name cannot be empty")
         return value.strip()
 
+    @model_validator(mode="after")
+    def _validate_model_endpoints(self) -> SentinelConfig:
+        """Reject unsafe model endpoint schemes and link-local/metadata targets at load time."""
+        try:
+            validate_outbound_url(self.ollama_base_url, ())
+            if self.openai_compat_base_url.strip():
+                validate_outbound_url(self.openai_compat_base_url, ())
+        except SecurityPolicyError as exc:
+            raise ValueError(str(exc)) from exc
+        return self
+
     def model_is_external_egress(self) -> bool:
         """True if the active model endpoint leaves localhost loopback."""
         if self.model_provider == "mock":
@@ -189,9 +201,43 @@ def _parse_bool(raw: str, name: str) -> bool:
     raise ConfigError(f"invalid boolean for {name}: {raw!r} (expected true/false)")
 
 
+_DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _parse_dotenv(path: Path) -> dict[str, str]:
+    """Parse a minimal KEY=VALUE `.env` file (no interpolation, no command execution)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"failed to read .env file {path}: {exc}") from exc
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip().lstrip("\ufeff")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not _DOTENV_KEY_RE.match(key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
 def load_config(config_file: Path | None = None, env: dict[str, str] | None = None) -> SentinelConfig:
-    """Load config from optional YAML file and PR_SENTINEL_* environment variables."""
+    """Load config from optional `.env`, YAML file, and PR_SENTINEL_* environment variables."""
     source_env = dict(os.environ if env is None else env)
+    if env is None:
+        dotenv_path = (config_file.parent if config_file is not None else Path.cwd()) / ".env"
+        if dotenv_path.is_file():
+            for key, value in _parse_dotenv(dotenv_path).items():
+                source_env.setdefault(key, value)
     data: dict[str, object] = {}
 
     if config_file is not None:

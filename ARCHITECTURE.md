@@ -192,3 +192,10 @@ Use `BLOCKED` if a dependency, missing permission, missing input or tool limitat
 - Durable decisions: `DECISIONS.md`
 - Research evidence: `RESEARCH_LOG.md`
 - Stage process: `SCALE-PLAYBOOK.md`
+
+## Hardening Notes (Current Implementation)
+
+- **Boundaries:** `core/` remains free of Git/LLM/web SDK imports. Git adapters validate outbound URLs and external JSON shapes before use. Model adapters validate endpoint URLs and response envelopes. Scanner adapters normalize paths and mark partial/malformed output as `DEGRADED`.
+- **Untrusted data flow:** Diff and metadata text enter prompts only inside escaped `<untrusted_code>` delimiters after secret redaction. Model findings pass JSON Schema validation, evidence/path/line validation, deduplication, ranking, and output sanitization before export.
+- **Persistence:** SQLite WAL storage uses one serialized connection lock, versioned migrations (schema version 2 allows repeated runs for the same idempotency key), transactional final-result writes, and cascading cleanup with feedback deletion.
+- **Server:** FastAPI routes return one error envelope with redacted messages. Protected routes require a bearer token, or loopback-only clients when no token is set. Webhooks enforce signatures, body size, JSON shape, and delivery deduplication; they do not yet enqueue review jobs.

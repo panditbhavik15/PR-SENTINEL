@@ -8,7 +8,7 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
-from pr_sentinel.core.redaction import redact_secrets
+from pr_sentinel.core.redaction import redact_secrets, redact_value
 
 
 class JsonRedactingFormatter(logging.Formatter):
@@ -24,7 +24,7 @@ class JsonRedactingFormatter(logging.Formatter):
         extra_fields = getattr(record, "structured", None)
         if isinstance(extra_fields, dict):
             for key, value in extra_fields.items():
-                payload[key] = redact_secrets(value) if isinstance(value, str) else value
+                payload[key] = redact_value(value)
         if record.exc_info:
             payload["exception"] = redact_secrets(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False, default=str)

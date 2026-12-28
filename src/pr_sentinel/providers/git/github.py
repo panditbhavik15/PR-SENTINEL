@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from typing import Any
 
 import httpx
 
@@ -18,7 +17,16 @@ from pr_sentinel.errors import (
     ProviderRateLimitError,
 )
 from pr_sentinel.exporters.markdown import export_markdown
-from pr_sentinel.providers.git.base import AdapterStatus, ChangedFileEntry, PublishResult, ReviewTarget
+from pr_sentinel.providers.git.base import (
+    AdapterStatus,
+    ChangedFileEntry,
+    PublishResult,
+    ReviewTarget,
+    as_dict,
+    as_int,
+    parse_json_list,
+    parse_json_object,
+)
 
 GITHUB_FILES_CEILING = 3_000
 
@@ -90,7 +98,10 @@ class GitHubAdapter:
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
             resp = client.get(url, headers=self._headers())
         self._check_response(resp)
-        doc: dict[str, Any] = resp.json()
+        doc = parse_json_object(resp, "GitHub")
+        user = as_dict(doc.get("user"))
+        base = as_dict(doc.get("base"))
+        head = as_dict(doc.get("head"))
         return ChangeRequest(
             provider="github",
             repo=RepositoryRef(provider="github", repo_id=f"{owner}/{repo}", display_name=f"{owner}/{repo}"),
@@ -98,11 +109,11 @@ class GitHubAdapter:
             number=target.pr_number,
             title=str(doc.get("title", "")),
             description=str(doc.get("body") or ""),
-            author=str((doc.get("user") or {}).get("login", "")),
-            base_ref=str((doc.get("base") or {}).get("ref", target.base_ref)),
-            head_ref=str((doc.get("head") or {}).get("ref", target.head_ref)),
-            base_sha=str((doc.get("base") or {}).get("sha", "")),
-            head_sha=str((doc.get("head") or {}).get("sha", "")),
+            author=str(user.get("login", "")),
+            base_ref=str(base.get("ref", target.base_ref)),
+            head_ref=str(head.get("ref", target.head_ref)),
+            base_sha=str(base.get("sha", "")),
+            head_sha=str(head.get("sha", "")),
             url=str(doc.get("html_url") or ""),
         )
 
@@ -117,22 +128,30 @@ class GitHubAdapter:
                 url = f"{self.api_url}/repos/{owner}/{repo}/pulls/{target.pr_number}/files"
                 resp = client.get(url, headers=self._headers(), params={"per_page": 100, "page": page})
                 self._check_response(resp)
-                batch = resp.json()
-                if not isinstance(batch, list) or not batch:
+                batch = parse_json_list(resp, "GitHub")
+                if not batch:
                     break
                 for item in batch:
-                    raw_path = str(item.get("filename", ""))
-                    safe_path = sanitize_repo_path(raw_path)
+                    if not isinstance(item, dict):
+                        raise ProviderError("GitHub /files returned a non-object entry")
+                    raw_path = item.get("filename")
+                    if not isinstance(raw_path, str) or not raw_path.strip():
+                        raise ProviderError("GitHub /files entry is missing a filename")
                     old_raw = item.get("previous_filename")
+                    patch_raw = item.get("patch")
+                    if old_raw is not None and not isinstance(old_raw, str):
+                        raise ProviderError("GitHub /files entry has an invalid previous_filename")
+                    if patch_raw is not None and not isinstance(patch_raw, str):
+                        raise ProviderError("GitHub /files entry has an invalid patch")
                     entries.append(
                         ChangedFileEntry(
-                            file_path=safe_path,
-                            old_path=sanitize_repo_path(str(old_raw)) if old_raw else None,
+                            file_path=sanitize_repo_path(raw_path),
+                            old_path=sanitize_repo_path(old_raw) if old_raw else None,
                             change_type=str(item.get("status", "modified")),
-                            lines_added=int(item.get("additions", 0)),
-                            lines_deleted=int(item.get("deletions", 0)),
-                            patch=item.get("patch"),
-                            truncated="patch" not in item,
+                            lines_added=as_int(item.get("additions", 0)),
+                            lines_deleted=as_int(item.get("deletions", 0)),
+                            patch=patch_raw,
+                            truncated=patch_raw is None,
                         )
                     )
                 if len(entries) >= GITHUB_FILES_CEILING:
@@ -174,12 +193,23 @@ class GitHubAdapter:
         owner, repo = _split_repo(target.repo_ref)
         base_comments = f"{self.api_url}/repos/{owner}/{repo}/issues/{target.pr_number}/comments"
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
-            existing = client.get(base_comments, headers=self._headers(), params={"per_page": 100})
-            self._check_response(existing)
             match_id: int | None = None
-            for comment in existing.json() if isinstance(existing.json(), list) else []:
-                if marker in str(comment.get("body", "")):
-                    match_id = int(comment["id"])
+            for page in range(1, 21):
+                existing = client.get(
+                    base_comments, headers=self._headers(), params={"per_page": 100, "page": page}
+                )
+                self._check_response(existing)
+                comments = parse_json_list(existing, "GitHub")
+                for comment in comments:
+                    if not isinstance(comment, dict):
+                        raise ProviderError("GitHub comments response contained a non-object entry")
+                    if marker in str(comment.get("body", "")):
+                        cid_val = comment.get("id")
+                        if isinstance(cid_val, bool) or not isinstance(cid_val, (int, str)):
+                            raise ProviderError("GitHub comment entry is missing a valid id")
+                        match_id = int(cid_val)
+                        break
+                if match_id is not None or len(comments) < 100:
                     break
             if match_id is not None:
                 upd = client.patch(
@@ -188,9 +218,13 @@ class GitHubAdapter:
                     json={"body": body},
                 )
                 self._check_response(upd)
+                parse_json_object(upd, "GitHub")
                 cid = str(match_id)
             else:
                 crt = client.post(base_comments, headers=self._headers(), json={"body": body})
                 self._check_response(crt)
-                cid = str(crt.json().get("id", ""))
+                created = parse_json_object(crt, "GitHub")
+                if "id" not in created:
+                    raise ProviderError("GitHub comment creation response is missing an id")
+                cid = str(created["id"])
         return PublishResult(published=True, dry_run=False, provider=self.name, comment_ids=[cid], summary_markdown=body)
