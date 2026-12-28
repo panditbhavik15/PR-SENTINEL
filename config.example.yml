@@ -1,0 +1,88 @@
+# PR-SENTINEL development configuration example.
+# Copy to config.yml (or a local file) and run: pr-sentinel --config config.yml doctor
+# Never commit real API keys or tokens. Environment variables override YAML values.
+
+model_provider: router
+model_name: mock-deterministic-v1
+offline: true
+
+db_path: .pr-sentinel/state.db
+retention_days: 30
+log_level: INFO
+
+# Provider endpoints. Keep offline=true unless you intend external model egress.
+ollama_base_url: http://127.0.0.1:11434
+openai_compat_base_url: ""
+anthropic_base_url: https://api.anthropic.com
+gemini_base_url: https://generativelanguage.googleapis.com
+
+# Role-based routing. Set real API keys only through environment variables:
+# PR_SENTINEL_OPENAI_COMPAT_API_KEY, PR_SENTINEL_ANTHROPIC_API_KEY, PR_SENTINEL_GEMINI_API_KEY.
+model_routing:
+  fast:
+    provider: mock
+    model: mock-deterministic-v1
+  standard:
+    provider: ollama
+    model: qwen2.5-coder:7b
+  deep:
+    provider: ollama
+    model: qwen2.5-coder:14b
+  security:
+    provider: ollama
+    model: qwen2.5-coder:14b
+  fallbacks:
+    - provider: mock
+      model: mock-deterministic-v1
+  retry_attempts: 1
+  backoff_base_s: 0.5
+  backoff_max_s: 8.0
+
+intelligence:
+  enabled: true
+  agents: [security, bug_detection, architecture, performance, test_quality]
+  max_parallel_agents: 3
+  agent_timeout_s: 120.0
+  investigation_max_depth: 2
+  investigation_max_findings: 15
+  investigation_token_budget: 4000
+  fix_generation_enabled: true
+  fix_max_proposals: 5
+  fix_test_timeout_s: 60.0
+  memory_enabled: true
+  memory_ttl_days: 90
+  input_cost_per_1k_usd: 0.0
+  output_cost_per_1k_usd: 0.0
+
+performance:
+  cache_enabled: true
+  cache_ttl_days: 7
+  parse_cache_enabled: true
+  parse_cache_max_entries: 512
+  max_concurrent_jobs: 2
+
+ci_policy:
+  block_on_critical: true
+  block_on_high: true
+  block_on_medium: false
+  block_on_partial: true
+
+limits:
+  max_file_bytes: 262144
+  ast_max_bytes: 1048576
+  parse_timeout_s: 2.0
+  batch_token_budget: 6000
+  provider_timeout_s: 120.0
+  max_retries: 3
+  circuit_breaker_threshold: 5
+  run_timeout_s: 1800.0
+  scanner_timeout_s: 180.0
+  max_inline_comments: 25
+
+policy:
+  min_severity: info
+  include_context_lines: true
+  max_findings: 200
+
+# For GitHub PR publishing and AI review status, prefer environment variables:
+# PR_SENTINEL_GITHUB_TOKEN, PR_SENTINEL_GITHUB_API_URL.

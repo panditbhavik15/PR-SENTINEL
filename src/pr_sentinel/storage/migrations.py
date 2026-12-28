@@ -170,6 +170,22 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             ON review_memory(expires_at);
         """,
     ),
+    (
+        4,
+        """
+        CREATE TABLE IF NOT EXISTS review_result_cache (
+            cache_key TEXT PRIMARY KEY,
+            result_json TEXT NOT NULL,
+            model_provider TEXT NOT NULL DEFAULT '',
+            model_name TEXT NOT NULL DEFAULT '',
+            diff_sha256 TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_result_cache_expires
+            ON review_result_cache(expires_at);
+        """,
+    ),
 )
 
 

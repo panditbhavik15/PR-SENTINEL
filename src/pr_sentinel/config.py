@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validat
 
 from pr_sentinel.errors import ConfigError, SecurityPolicyError
 
-ModelProviderName = Literal["mock", "ollama", "openai_compat"]
+ModelProviderName = Literal["mock", "ollama", "openai_compat", "anthropic", "gemini", "router"]
+RouteRole = Literal["fast", "standard", "deep", "security"]
 SeverityLevel = Literal["critical", "high", "medium", "low", "info"]
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -130,6 +131,62 @@ class ReviewIntelligenceConfig(BaseModel):
         return seen
 
 
+class ModelRouteTarget(BaseModel):
+    """One provider/model choice used by the intelligent model router."""
+
+    provider: ModelProviderName = "ollama"
+    model: str = "qwen2.5-coder:7b"
+
+    @field_validator("model")
+    @classmethod
+    def _non_empty_route_model(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("route model cannot be empty")
+        return value.strip()
+
+
+class ModelRoutingConfig(BaseModel):
+    """Role-based model selection, fallback chain, and retry policy."""
+
+    fast: ModelRouteTarget = Field(default_factory=lambda: ModelRouteTarget(provider="ollama", model="qwen2.5-coder:7b"))
+    standard: ModelRouteTarget = Field(default_factory=lambda: ModelRouteTarget(provider="ollama", model="qwen2.5-coder:7b"))
+    deep: ModelRouteTarget = Field(default_factory=lambda: ModelRouteTarget(provider="ollama", model="qwen2.5-coder:14b"))
+    security: ModelRouteTarget = Field(default_factory=lambda: ModelRouteTarget(provider="ollama", model="qwen2.5-coder:14b"))
+    fallbacks: list[ModelRouteTarget] = Field(default_factory=list)
+    retry_attempts: int = Field(default=1, ge=0, le=5)
+    backoff_base_s: float = Field(default=0.5, ge=0.0, le=30.0)
+    backoff_max_s: float = Field(default=8.0, ge=0.0, le=120.0)
+
+    def route_for(self, role: str) -> ModelRouteTarget:
+        """Resolve a logical role to its configured provider/model target."""
+        mapping: dict[str, ModelRouteTarget] = {
+            "fast": self.fast,
+            "standard": self.standard,
+            "deep": self.deep,
+            "security": self.security,
+        }
+        return mapping.get(role, self.standard)
+
+
+class PerformanceConfig(BaseModel):
+    """Phase 3 performance, incremental review, caching, and queue settings."""
+
+    cache_enabled: bool = True
+    cache_ttl_days: int = Field(default=7, ge=1, le=365)
+    parse_cache_enabled: bool = True
+    parse_cache_max_entries: int = Field(default=512, ge=1, le=10_000)
+    max_concurrent_jobs: int = Field(default=2, ge=1, le=16)
+
+
+class CIPolicyConfig(BaseModel):
+    """Policy used to map AI review findings to a separate CI review status."""
+
+    block_on_critical: bool = True
+    block_on_high: bool = True
+    block_on_medium: bool = False
+    block_on_partial: bool = True
+
+
 class SentinelConfig(BaseModel):
     """Top-level validated PR Sentinel configuration."""
 
@@ -138,6 +195,11 @@ class SentinelConfig(BaseModel):
     ollama_base_url: str = "http://127.0.0.1:11434"
     openai_compat_base_url: str = ""
     openai_compat_api_key: SecretStr = SecretStr("")
+    anthropic_base_url: str = "https://api.anthropic.com"
+    anthropic_api_key: SecretStr = SecretStr("")
+    gemini_base_url: str = "https://generativelanguage.googleapis.com"
+    gemini_api_key: SecretStr = SecretStr("")
+    model_routing: ModelRoutingConfig = Field(default_factory=ModelRoutingConfig)
     offline: bool = True
 
     db_path: Path = Path(".pr-sentinel/state.db")
@@ -173,6 +235,8 @@ class SentinelConfig(BaseModel):
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
     intelligence: ReviewIntelligenceConfig = Field(default_factory=ReviewIntelligenceConfig)
+    performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
+    ci_policy: CIPolicyConfig = Field(default_factory=CIPolicyConfig)
 
     @field_validator("model_name")
     @classmethod
@@ -188,19 +252,37 @@ class SentinelConfig(BaseModel):
             validate_outbound_url(self.ollama_base_url, ())
             if self.openai_compat_base_url.strip():
                 validate_outbound_url(self.openai_compat_base_url, ())
+            validate_outbound_url(self.anthropic_base_url, ())
+            validate_outbound_url(self.gemini_base_url, ())
         except SecurityPolicyError as exc:
             raise ValueError(str(exc)) from exc
         return self
 
+    def provider_is_external_egress(self, provider: ModelProviderName, model_name: str = "") -> bool:
+        """True if a provider/model endpoint leaves localhost loopback."""
+        del model_name
+        if provider == "mock":
+            return False
+        if provider == "ollama":
+            return not is_loopback_url(self.ollama_base_url)
+        if provider == "openai_compat":
+            return not self.openai_compat_base_url or not is_loopback_url(self.openai_compat_base_url)
+        if provider in ("anthropic", "gemini"):
+            return True
+        if provider == "router":
+            targets = [
+                self.model_routing.fast,
+                self.model_routing.standard,
+                self.model_routing.deep,
+                self.model_routing.security,
+                *self.model_routing.fallbacks,
+            ]
+            return any(self.provider_is_external_egress(t.provider, t.model) for t in targets)
+        return True
+
     def model_is_external_egress(self) -> bool:
         """True if the active model endpoint leaves localhost loopback."""
-        if self.model_provider == "mock":
-            return False
-        if self.model_provider == "ollama":
-            return not is_loopback_url(self.ollama_base_url)
-        if not self.openai_compat_base_url:
-            return True
-        return not is_loopback_url(self.openai_compat_base_url)
+        return self.provider_is_external_egress(self.model_provider, self.model_name)
 
     def assert_offline_safe(self) -> None:
         """Fail closed when offline mode is requested with an external model endpoint."""
@@ -218,6 +300,9 @@ class SentinelConfig(BaseModel):
             "ollama_base_url": self.ollama_base_url,
             "openai_compat_configured": bool(self.openai_compat_base_url),
             "openai_compat_api_key_set": bool(self.openai_compat_api_key.get_secret_value()),
+            "anthropic_api_key_set": bool(self.anthropic_api_key.get_secret_value()),
+            "gemini_api_key_set": bool(self.gemini_api_key.get_secret_value()),
+            "model_routing": self.model_routing.model_dump(),
             "offline": self.offline,
             "model_is_external_egress": self.model_is_external_egress(),
             "db_path": str(self.db_path),
@@ -230,6 +315,8 @@ class SentinelConfig(BaseModel):
             "limits": self.limits.model_dump(),
             "policy": self.policy.model_dump(),
             "intelligence": self.intelligence.model_dump(),
+            "performance": self.performance.model_dump(),
+            "ci_policy": self.ci_policy.model_dump(),
         }
 
 
@@ -300,6 +387,10 @@ def load_config(config_file: Path | None = None, env: dict[str, str] | None = No
         "PR_SENTINEL_OLLAMA_BASE_URL": "ollama_base_url",
         "PR_SENTINEL_OPENAI_COMPAT_BASE_URL": "openai_compat_base_url",
         "PR_SENTINEL_OPENAI_COMPAT_API_KEY": "openai_compat_api_key",
+        "PR_SENTINEL_ANTHROPIC_BASE_URL": "anthropic_base_url",
+        "PR_SENTINEL_ANTHROPIC_API_KEY": "anthropic_api_key",
+        "PR_SENTINEL_GEMINI_BASE_URL": "gemini_base_url",
+        "PR_SENTINEL_GEMINI_API_KEY": "gemini_api_key",
         "PR_SENTINEL_DB_PATH": "db_path",
         "PR_SENTINEL_LOG_LEVEL": "log_level",
         "PR_SENTINEL_GITHUB_TOKEN": "github_token",
@@ -389,6 +480,78 @@ def load_config(config_file: Path | None = None, env: dict[str, str] | None = No
         ]
     if intel_data:
         data["intelligence"] = intel_data
+
+    perf_data: dict[str, object] = {}
+    existing_perf = data.get("performance")
+    if isinstance(existing_perf, dict):
+        perf_data.update(existing_perf)
+    for env_name, field in (
+        ("PR_SENTINEL_CACHE_ENABLED", "cache_enabled"),
+        ("PR_SENTINEL_PARSE_CACHE_ENABLED", "parse_cache_enabled"),
+    ):
+        if env_name in source_env and source_env[env_name].strip():
+            perf_data[field] = _parse_bool(source_env[env_name], env_name)
+    for env_name, field in (
+        ("PR_SENTINEL_CACHE_TTL_DAYS", "cache_ttl_days"),
+        ("PR_SENTINEL_PARSE_CACHE_MAX_ENTRIES", "parse_cache_max_entries"),
+        ("PR_SENTINEL_MAX_CONCURRENT_JOBS", "max_concurrent_jobs"),
+    ):
+        if env_name in source_env and source_env[env_name].strip():
+            perf_data[field] = source_env[env_name].strip()
+    if perf_data:
+        data["performance"] = perf_data
+
+    route_data: dict[str, object] = {}
+    existing_route = data.get("model_routing")
+    if isinstance(existing_route, dict):
+        route_data.update(existing_route)
+    for env_name, field in (
+        ("PR_SENTINEL_ROUTER_FAST", "fast"),
+        ("PR_SENTINEL_ROUTER_STANDARD", "standard"),
+        ("PR_SENTINEL_ROUTER_DEEP", "deep"),
+        ("PR_SENTINEL_ROUTER_SECURITY", "security"),
+    ):
+        raw_route = source_env.get(env_name, "").strip()
+        if raw_route:
+            if ":" not in raw_route:
+                raise ConfigError(f"invalid route for {env_name}: expected provider:model")
+            provider, model = raw_route.split(":", 1)
+            route_data[field] = {"provider": provider.strip(), "model": model.strip()}
+    if source_env.get("PR_SENTINEL_ROUTER_FALLBACKS", "").strip():
+        fallbacks = []
+        for item in source_env["PR_SENTINEL_ROUTER_FALLBACKS"].split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ":" not in item:
+                raise ConfigError("invalid PR_SENTINEL_ROUTER_FALLBACKS entry: expected provider:model")
+            provider, model = item.split(":", 1)
+            fallbacks.append({"provider": provider.strip(), "model": model.strip()})
+        route_data["fallbacks"] = fallbacks
+    for env_name, field in (
+        ("PR_SENTINEL_ROUTER_RETRY_ATTEMPTS", "retry_attempts"),
+        ("PR_SENTINEL_ROUTER_BACKOFF_BASE_S", "backoff_base_s"),
+        ("PR_SENTINEL_ROUTER_BACKOFF_MAX_S", "backoff_max_s"),
+    ):
+        if env_name in source_env and source_env[env_name].strip():
+            route_data[field] = source_env[env_name].strip()
+    if route_data:
+        data["model_routing"] = route_data
+
+    ci_data: dict[str, object] = {}
+    existing_ci = data.get("ci_policy")
+    if isinstance(existing_ci, dict):
+        ci_data.update(existing_ci)
+    for env_name, field in (
+        ("PR_SENTINEL_CI_BLOCK_ON_CRITICAL", "block_on_critical"),
+        ("PR_SENTINEL_CI_BLOCK_ON_HIGH", "block_on_high"),
+        ("PR_SENTINEL_CI_BLOCK_ON_MEDIUM", "block_on_medium"),
+        ("PR_SENTINEL_CI_BLOCK_ON_PARTIAL", "block_on_partial"),
+    ):
+        if env_name in source_env and source_env[env_name].strip():
+            ci_data[field] = _parse_bool(source_env[env_name], env_name)
+    if ci_data:
+        data["ci_policy"] = ci_data
 
     try:
         return SentinelConfig.model_validate(data)

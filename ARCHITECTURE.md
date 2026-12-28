@@ -241,3 +241,33 @@ Key boundaries:
 - Fix proposals are generated from a redacted, delimiter-neutralized prompt; model output must match the finding ID and an existing workspace-relative path. The original workspace is never modified until explicit approval, and the file hash must still match the proposal baseline.
 - Memory is scoped by `provider:repo_ref` SQL keys, redacted before storage, expires by TTL, and can be deleted per record or per repository. It stores no secrets or full file content.
 - Background jobs and cancellation live in the local server process; review state is still persisted in SQLite.
+
+## Phase 3 — Model Routing, Caching, and CI/CD
+
+```mermaid
+flowchart LR
+    DIFF[Changed files / incremental diff] --> PC[Parse cache: bounded LRU + TTL]
+    PC --> ENGINE[Review engine]
+    ENGINE --> RC[(SQLite review-result cache)]
+    RC -->|hit, exact inputs| RESULT[ReviewResult with cache_hit metadata]
+    ENGINE --> ORCH[Bounded parallel agents]
+    ORCH --> ROUTER[ModelRouter: fast/standard/deep/security]
+    ROUTER --> OLL[Ollama]
+    ROUTER --> OAI[OpenAI-compatible]
+    ROUTER --> ANT[Anthropic]
+    ROUTER --> GEM[Gemini]
+    ROUTER --> MOCK[Mock / deterministic tests]
+    ROUTER -.retry, jitter, fallback.-> ROUTER
+    RESULT --> POLICY[CI status policy: pr-sentinel/ai-review]
+    POLICY --> GH[GitHub commit status + PR comment]
+    CI[GitHub Actions CI] --> GH
+    CI -.separate workflow check.-> GATE[Branch protection rule]
+    GH -.separate AI review context.-> GATE
+    CD[GitHub Actions CD: tag -> GHCR + artifacts] --> ENV[Staging -> approval -> Production]
+```
+
+- **Language choice:** Python stays for the engine, routing, cache, server, and CI tooling; TypeScript stays for the dashboard. No extra language runtime is needed for the measured bottlenecks.
+- **Routing:** `ModelRouter` selects a logical role from the prompt (security, deep, fast, standard), retries timeout/unavailable/rate-limit failures with exponential backoff and jitter, honors `Retry-After` when provided, then fails over to configured fallbacks. It records per-route requests, failures, retries, fallbacks, tokens, and latency in `stats_snapshot()`.
+- **Caching:** Parse results reuse unchanged file content in a bounded LRU/TTL cache. Final completed reviews are stored in SQLite `review_result_cache` (migration 4). Cache keys include diff hash, provider/model/routing, prompt version, policy, intelligence, scanners, workspace, and review-affecting memory. Cache is skipped for resumes, scanners-only, partial runs, or when disabled.
+- **Concurrency and limits:** Agent concurrency is capped by `max_parallel_agents`; background server jobs are capped by `max_concurrent_jobs` via a semaphore; retry, timeout, token, batch, scanner, fix-copy, and run limits remain enforced.
+- **CI separation:** CI test workflows and the AI review workflow are separate. The `pr-sentinel/ai-review` commit status can fail from findings, partial runs, or failed/pending CI conclusions, but it can never turn a failed CI test workflow into a pass.

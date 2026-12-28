@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import random
 import re
@@ -20,7 +21,7 @@ from pr_sentinel.agents.investigation import investigate_findings
 from pr_sentinel.agents.memory import MemoryContext, load_memory_context, memory_repo_key, record_run_memory
 from pr_sentinel.agents.orchestrator import AgentOrchestrator
 from pr_sentinel.agents.regression import analyze_regressions
-from pr_sentinel.config import LimitsConfig, ReviewIntelligenceConfig, ReviewPolicyConfig
+from pr_sentinel.config import LimitsConfig, PerformanceConfig, ReviewIntelligenceConfig, ReviewPolicyConfig
 from pr_sentinel.core.batcher import build_review_batches
 from pr_sentinel.core.classifier import classify_file
 from pr_sentinel.core.dedup import deduplicate_findings
@@ -58,6 +59,7 @@ from pr_sentinel.errors import (
 )
 from pr_sentinel.intelligence.graph import build_contract_digests, build_dependency_graph
 from pr_sentinel.intelligence.parser import ParsedFileResult, parse_file_intelligence
+from pr_sentinel.performance.cache import ParseResultCache, parse_cache_key
 from pr_sentinel.providers.llm.base import ModelProvider
 from pr_sentinel.providers.llm.prompts import (
     FINDING_BATCH_SCHEMA,
@@ -229,6 +231,7 @@ class ReviewEngine:
         retention_days: int = 30,
         sleep_fn: Any = _sleep_backoff,
         intelligence: ReviewIntelligenceConfig | None = None,
+        performance: PerformanceConfig | None = None,
         cancel_token: CancellationToken | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> None:
@@ -241,8 +244,72 @@ class ReviewEngine:
         self.retention_days = retention_days
         self._sleep_fn = sleep_fn
         self.intelligence = intelligence or ReviewIntelligenceConfig(enabled=False)
+        self.performance = performance or PerformanceConfig()
         self.cancel_token = cancel_token or CancellationToken()
         self._progress = progress_callback
+        self._parse_cache = (
+            ParseResultCache(
+                max_entries=self.performance.parse_cache_max_entries,
+                ttl_s=3_600.0,
+            )
+            if self.performance.parse_cache_enabled
+            else None
+        )
+
+    def _review_cache_key(
+        self,
+        normalized_diff: NormalizedDiff,
+        prompt_version: str,
+        workspace: Path | None,
+        scanners_only: bool,
+    ) -> str:
+        """Cache identity includes diff, model/routing, policy, scanners, and review-affecting memory."""
+        provider = self.model_provider
+        scanner_names = sorted(
+            getattr(s, "tool_name", type(s).__name__) for s in (self.scanners or [])
+        )
+        memory_sig: list[tuple[str, str]] = []
+        if self.intelligence.enabled and self.intelligence.memory_enabled:
+            list_memory = getattr(self.checkpoint_store, "list_memory", None)
+            if callable(list_memory):
+                repo_key = memory_repo_key(
+                    normalized_diff.change.provider, normalized_diff.change.repo.display_name
+                )
+                try:
+                    entries = list_memory(repo_key, limit=500)
+                    memory_sig = sorted(
+                        (e.memory_id, e.created_at)
+                        for e in entries
+                        if e.kind in ("false_positive", "convention", "accepted_fix")
+                    )
+                except Exception:
+                    logger.debug("could not read memory for cache key", exc_info=True)
+        routing_repr = (
+            provider.routing.model_dump(mode="json")
+            if hasattr(provider, "routing")
+            else None
+        )
+        payload = {
+            "diff_sha256": normalized_diff.diff_sha256,
+            "provider": provider.provider_id,
+            "model": provider.model_name,
+            "base_url": getattr(provider, "base_url", ""),
+            "routing": routing_repr,
+            "prompt_version": prompt_version,
+            "scanners_only": scanners_only,
+            "scanners": scanner_names,
+            "policy": self.policy.model_dump(mode="json"),
+            "intelligence": self.intelligence.model_dump(mode="json"),
+            "performance": {
+                "cache_ttl_days": self.performance.cache_ttl_days,
+                "parse_cache_enabled": self.performance.parse_cache_enabled,
+                "parse_cache_max_entries": self.performance.parse_cache_max_entries,
+            },
+            "workspace": str(workspace.resolve()) if workspace is not None else "",
+            "memory": memory_sig,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _emit(self, stage: str, pct: float, detail: str, **extra: Any) -> None:
         if self._progress is None:
@@ -281,6 +348,11 @@ class ReviewEngine:
         cancelled = False
         self._emit("initializing", 0.0, f"starting review {actual_run_id}")
 
+        cache_key = (
+            self._review_cache_key(normalized_diff, prompt_version, workspace, scanners_only)
+            if self.performance.cache_enabled and not resume and not scanners_only
+            else ""
+        )
         if self.checkpoint_store is not None:
             self.checkpoint_store.init_run(
                 run_id=actual_run_id,
@@ -295,6 +367,41 @@ class ReviewEngine:
                 model_name="none" if scanners_only else self.model_provider.model_name,
                 retention_days=self.retention_days,
             )
+
+        if cache_key and self.checkpoint_store is not None:
+            get_cached = getattr(self.checkpoint_store, "get_cached_review", None)
+            if callable(get_cached):
+                cached = get_cached(cache_key)
+                if cached is not None:
+                    cached_metrics = cached.metrics.model_copy(
+                        update={"wall_time_s": round(time.monotonic() - t_start, 4)}
+                    )
+                    cache_metadata = {
+                        **cached.metadata,
+                        "cache_hit": True,
+                        "cached_run_id": cached.run_id,
+                        "cache_key": cache_key[:16],
+                    }
+                    hit = cached.model_copy(
+                        deep=True,
+                        update={
+                            "run_id": actual_run_id,
+                            "idempotency_key": idem_key,
+                            "metrics": cached_metrics,
+                            "started_at": started_at,
+                            "finished_at": utc_now_iso(),
+                            "metadata": cache_metadata,
+                        },
+                    )
+                    self.checkpoint_store.save_final_result(hit)
+                    self._emit(
+                        "done",
+                        100.0,
+                        f"review {hit.run_id} served from cache",
+                        run_id=hit.run_id,
+                        cache_hit=True,
+                    )
+                    return hit
 
         # Step 5: Classify files and initialize File-Status Ledger (invariant: 100% accounted).
         ledger = FileStatusLedger()
@@ -334,11 +441,20 @@ class ReviewEngine:
         parsed_files: dict[str, ParsedFileResult] = {}
         symbols_by_path = {}
         for fpath in eligible_paths:
-            parsed = parse_file_intelligence(
+            pkey = parse_cache_key(
                 diffs_by_path[fpath],
                 ast_max_bytes=self.limits.ast_max_bytes,
                 parse_timeout_s=self.limits.parse_timeout_s,
             )
+            parsed = self._parse_cache.get(pkey) if self._parse_cache is not None else None
+            if parsed is None:
+                parsed = parse_file_intelligence(
+                    diffs_by_path[fpath],
+                    ast_max_bytes=self.limits.ast_max_bytes,
+                    parse_timeout_s=self.limits.parse_timeout_s,
+                )
+                if self._parse_cache is not None:
+                    self._parse_cache.put(pkey, parsed)
             parsed_files[fpath] = parsed
             symbols_by_path[fpath] = parsed.symbols
             ledger.set_parse_mode(fpath, parsed.parse_mode)
@@ -805,8 +921,30 @@ class ReviewEngine:
                 "memory_records_applied": len(memory_ctx.applied_memory_ids),
             },
         )
+        metadata = result.metadata
+        metadata["cache_hit"] = False
+        if self._parse_cache is not None:
+            metadata["parse_cache"] = self._parse_cache.stats()
+        result.metadata = metadata
         if self.checkpoint_store is not None:
             self.checkpoint_store.save_final_result(result)
+            put_cached = getattr(self.checkpoint_store, "put_cached_review", None)
+            if (
+                cache_key
+                and callable(put_cached)
+                and result.status == "COMPLETED"
+                and not result.partial
+            ):
+                try:
+                    put_cached(
+                        cache_key,
+                        result,
+                        ttl_days=self.performance.cache_ttl_days,
+                        model_provider=result.model_provider,
+                        model_name=result.model_name,
+                    )
+                except Exception:
+                    logger.warning("failed to write review result cache", exc_info=True)
         if (
             self.intelligence.enabled
             and self.intelligence.memory_enabled

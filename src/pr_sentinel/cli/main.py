@@ -11,6 +11,7 @@ from typing import Any
 from pr_sentinel.agents.consensus import finding_fingerprint
 from pr_sentinel.agents.fixes import apply_fix_proposal
 from pr_sentinel.agents.memory import record_accepted_fix_memory
+from pr_sentinel.ci.status import map_review_to_ci_status, publish_github_commit_status
 from pr_sentinel.config import SentinelConfig, load_config
 from pr_sentinel.core.engine import ReviewEngine
 from pr_sentinel.core.models import ReviewResult
@@ -25,27 +26,13 @@ from pr_sentinel.providers.git.github import GitHubAdapter
 from pr_sentinel.providers.git.gitlab import GitLabAdapter
 from pr_sentinel.providers.git.local import LocalGitAdapter
 from pr_sentinel.providers.llm.base import ModelProvider
-from pr_sentinel.providers.llm.mock import MockModelProvider
-from pr_sentinel.providers.llm.ollama import OllamaModelProvider
-from pr_sentinel.providers.llm.openai_compat import OpenAICompatibleProvider
+from pr_sentinel.providers.llm.factory import build_provider
 from pr_sentinel.security.scanners import GitleaksAdapter, OpengrepAdapter, OsvScannerAdapter
 from pr_sentinel.storage.sqlite_store import SQLiteCheckpointStore
 
 
 def _select_model(cfg: SentinelConfig, provider_override: str | None, model_override: str | None) -> ModelProvider:
-    name = provider_override or cfg.model_provider
-    model = model_override or cfg.model_name
-    if name == "mock":
-        return MockModelProvider(model_name=model if model_override else "mock-deterministic-v1")
-    if name == "ollama":
-        return OllamaModelProvider(base_url=cfg.ollama_base_url, model_name=model)
-    if name == "openai_compat":
-        return OpenAICompatibleProvider(
-            base_url=cfg.openai_compat_base_url,
-            model_name=model,
-            api_key=cfg.openai_compat_api_key.get_secret_value(),
-        )
-    raise SentinelError(f"unsupported model provider: {name!r}")
+    return build_provider(cfg, provider_override, model_override)
 
 
 def _select_git(cfg: SentinelConfig, provider: str) -> GitProviderAdapter:
@@ -119,6 +106,7 @@ def _cmd_review(args: argparse.Namespace, cfg: SentinelConfig) -> int:
             offline=cfg.offline,
             retention_days=cfg.retention_days,
             intelligence=cfg.intelligence,
+            performance=cfg.performance,
         )
         result = engine.review(
             normalized,
@@ -146,6 +134,31 @@ def _cmd_review(args: argparse.Namespace, cfg: SentinelConfig) -> int:
         if pub.warnings:
             for w in pub.warnings:
                 print(f"WARNING: {w}", file=sys.stderr)
+
+    if getattr(args, "publish_status", False):
+        if args.dry_run:
+            print("Dry-run: AI review commit status skipped.", file=sys.stderr)
+        elif args.provider != "github":
+            print("WARNING: --publish-status is implemented for GitHub only.", file=sys.stderr)
+        else:
+            decision = map_review_to_ci_status(
+                result, cfg.ci_policy, ci_conclusion=getattr(args, "ci_conclusion", "") or None
+            )
+            try:
+                published = publish_github_commit_status(
+                    api_url=cfg.github_api_url,
+                    token=cfg.github_token.get_secret_value(),
+                    repo_ref=args.repo or result.change.repo.repo_id,
+                    sha=result.change.head_sha,
+                    decision=decision,
+                    allowed_hosts=cfg.allowed_hosts,
+                )
+                print(
+                    f"Published {published['context']}={published['state']}: {decision.description}",
+                    file=sys.stderr,
+                )
+            except SentinelError as exc:
+                print(f"WARNING: could not publish commit status ({exc.code}): {exc}", file=sys.stderr)
 
     if result.partial and not args.allow_partial:
         return 2
@@ -405,7 +418,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--pr", type=int, default=None, help="PR / MR number")
     p_rev.add_argument("--base", default="main", help="Base git ref")
     p_rev.add_argument("--head", default="HEAD", help="Head git ref")
-    p_rev.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default=None)
+    p_rev.add_argument(
+        "--model-provider",
+        choices=("mock", "ollama", "openai_compat", "anthropic", "gemini", "router"),
+        default=None,
+    )
     p_rev.add_argument("--model", default=None)
     p_rev.add_argument("--format", choices=("markdown", "json", "sarif", "codeclimate"), default="markdown")
     p_rev.add_argument("--out", default="", help="Output file path")
@@ -420,6 +437,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preview publish output without posting comments (use with --publish)",
     )
     p_rev.add_argument("--publish", action="store_true", help="Explicitly post summary comment to remote provider")
+    p_rev.add_argument(
+        "--publish-status",
+        action="store_true",
+        help="Post separate pr-sentinel/ai-review commit status (GitHub only)",
+    )
+    p_rev.add_argument(
+        "--ci-conclusion",
+        choices=("success", "failure", "cancelled", "timed_out", "pending", "skipped"),
+        default="",
+        help="Known CI conclusion; failed or pending CI can never pass the AI review gate",
+    )
     p_rev.add_argument("--fail-on", choices=("info", "low", "medium", "high", "critical"), default=None)
     p_rev.add_argument("--no-multi-agent", action="store_true", help="Use single-provider review instead of specialized agents")
     p_rev.add_argument("--no-fixes", action="store_true", help="Disable safe AI fix proposal generation")
@@ -446,13 +474,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_purge.add_argument("--yes", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Check runtime, AST grammars, model provider, and scanners")
-    p_doc.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default=None)
+    p_doc.add_argument(
+        "--model-provider",
+        choices=("mock", "ollama", "openai_compat", "anthropic", "gemini", "router"),
+        default=None,
+    )
     p_doc.add_argument("--model", default=None)
     p_doc.add_argument("--json", action="store_true")
 
     p_bench = sub.add_parser("bench", help="Run tiered reproducible benchmarks")
     p_bench.add_argument("--tiers", default="500,2500,8000,20000")
-    p_bench.add_argument("--model-provider", choices=("mock", "ollama", "openai_compat"), default="mock")
+    p_bench.add_argument(
+        "--model-provider",
+        choices=("mock", "ollama", "openai_compat", "anthropic", "gemini", "router"),
+        default="mock",
+    )
     p_bench.add_argument("--model", default=None)
     p_bench.add_argument("--out", default="benchmarks/runs")
 

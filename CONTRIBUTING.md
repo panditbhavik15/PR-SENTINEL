@@ -32,3 +32,24 @@ Welcome! PR Sentinel is an open-source, local-first AI code review platform gove
 - Features: `.github/ISSUE_TEMPLATE/feature_request.md`.
 - Security vulnerabilities: **Do NOT open public issues** — follow `SECURITY.md`.
 - Behavior expectations: `CODE_OF_CONDUCT.md`.
+
+## 5. Local Development Setup (Phase 3)
+
+```bash
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows: .venv\Scripts\activate
+pip install -e ".[ast,server,dev]"
+cd web && npm ci && npm run build && cd ..
+bash scripts/check.sh          # one command: ruff, mypy, pytest+coverage, web build
+# Windows: powershell -File scripts/check.ps1
+```
+
+Configuration: copy `.env.example` to `.env` or copy `config.example.yml` to a local YAML file. Use `--model-provider mock --offline` for offline development. See `CI-CD-ARCHITECTURE.md` for model routing, CI/CD variables, security rules, and troubleshooting.
+
+## 6. CI/CD and Language Rules
+
+- Python handles the backend/engine/providers/CI tools; TypeScript handles the dashboard. Add another language only with a measured need and a clear API boundary.
+- All GitHub Actions are pinned to commit SHAs and use least-privilege permissions.
+- Never run untrusted PR head code with secrets; `ai-review.yml` checks out the trusted base revision and skips publishing on fork PRs.
+- Run `scripts/check.sh` or the CI commands before opening a PR. Report only commands and results you actually ran.
