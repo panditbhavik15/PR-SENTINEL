@@ -683,5 +683,7 @@ def test_workflows_are_valid_least_privilege_and_safe_for_forks() -> None:
     assert "environment: production" in cd_text
     assert "environment: staging" in cd_text
     assert "packages: write" in cd_text
-    assert "ghcr.io" in cd_text
+    assert cd["env"]["REGISTRY"] == "ghcr.io"
+    build_steps = cd["jobs"]["build-and-publish"]["steps"]
+    assert any("docker/build-push-action" in str(step.get("uses", "")) for step in build_steps)
     assert "release" in cd_text.lower()

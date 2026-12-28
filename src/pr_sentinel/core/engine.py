@@ -305,7 +305,11 @@ class ReviewEngine:
                 "parse_cache_enabled": self.performance.parse_cache_enabled,
                 "parse_cache_max_entries": self.performance.parse_cache_max_entries,
             },
-            "workspace": str(workspace.resolve()) if workspace is not None else "",
+            "workspace_hash": (
+                hashlib.sha256(str(workspace).encode("utf-8")).hexdigest()
+                if workspace is not None
+                else ""
+            ),
             "memory": memory_sig,
         }
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
