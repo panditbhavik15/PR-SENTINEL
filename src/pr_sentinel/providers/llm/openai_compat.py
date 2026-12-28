@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from pr_sentinel.config import is_loopback_url
+from pr_sentinel.config import is_loopback_url, validate_outbound_url
 from pr_sentinel.core.batcher import estimate_tokens
 from pr_sentinel.errors import (
     ModelOutputError,
@@ -18,6 +18,13 @@ from pr_sentinel.errors import (
     ProviderRateLimitError,
 )
 from pr_sentinel.providers.llm.base import ProviderHealth, StructuredModelResponse, TokenCount
+
+
+def _usage_int(raw: Any, fallback: int) -> int:
+    try:
+        return max(0, int(raw)) if raw is not None else fallback
+    except (TypeError, ValueError):
+        return fallback
 
 
 class OpenAICompatibleProvider:
@@ -34,7 +41,7 @@ class OpenAICompatibleProvider:
         max_context_tokens: int = 16_384,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_outbound_url(base_url.rstrip("/"), ()).rstrip("/") if base_url else ""
         self.model_name = model_name
         self._api_key = api_key
         self.max_context_tokens = max_context_tokens
@@ -105,7 +112,11 @@ class OpenAICompatibleProvider:
 
         try:
             envelope = resp.json()
-            raw_content = str(envelope["choices"][0]["message"]["content"])
+            if not isinstance(envelope, dict):
+                raise TypeError("response envelope must be an object")
+            raw_content = envelope["choices"][0]["message"]["content"]
+            if not isinstance(raw_content, str):
+                raise TypeError("message content must be a string")
             parsed = json.loads(raw_content)
         except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ModelOutputError(f"malformed structured response from endpoint: {exc}") from exc
@@ -113,9 +124,10 @@ class OpenAICompatibleProvider:
         if not isinstance(parsed, dict):
             raise ModelOutputError("structured response must be a JSON object")
 
-        usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-        tokens_in = int(usage.get("prompt_tokens") or estimate_tokens(user_payload))
-        tokens_out = int(usage.get("completion_tokens") or estimate_tokens(raw_content))
+        raw_usage = envelope.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        tokens_in = _usage_int(usage.get("prompt_tokens"), estimate_tokens(user_payload))
+        tokens_out = _usage_int(usage.get("completion_tokens"), estimate_tokens(raw_content))
         estimated = not usage
         return StructuredModelResponse(
             raw_text=raw_content,

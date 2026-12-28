@@ -14,6 +14,7 @@ from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.providers.git.base import AdapterStatus, ChangedFileEntry, PublishResult, ReviewTarget
 
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/\-~^@{}]+$")
+MAX_PATCH_BYTES = 50_000_000
 
 
 def _validate_git_ref(ref: str) -> str:
@@ -136,7 +137,18 @@ class LocalGitAdapter:
         if target.patch_file is not None:
             if not target.patch_file.is_file():
                 raise DiffParseError(f"patch file not found: {target.patch_file}")
-            raw_patch = target.patch_file.read_text(encoding="utf-8", errors="replace")
+            try:
+                size = target.patch_file.stat().st_size
+            except OSError as exc:
+                raise DiffParseError(f"cannot inspect patch file: {exc}") from exc
+            if size > MAX_PATCH_BYTES:
+                raise DiffParseError(
+                    f"patch file is {size} bytes; limit is {MAX_PATCH_BYTES} bytes"
+                )
+            try:
+                raw_patch = target.patch_file.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise DiffParseError(f"cannot read patch file: {exc}") from exc
             return parse_unified_diff(raw_patch, change, ingestion_mode="patch_file")
 
         repo_dir = (target.local_path or Path(".")).resolve()

@@ -2,7 +2,7 @@
 
 > **Open-source, self-hostable, local-first AI code review platform** — built with **SCALE + HERO v1.0**.
 >
-> **Current status:** **`Stage C — CREATION COMPLETE (CONDITIONAL PASS)`**. Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers, hybrid security layer, Git adapters, CLI, FastAPI server, and 10-screen React UI are implemented and tested locally (`24/24` tests, `81%` coverage). **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, and Docker image builds are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md`.
+> **Current status:** **`Stage C — CREATION COMPLETE (CONDITIONAL PASS)`**, plus a security and reliability audit (`38/38` tests, `81%` coverage, ruff and mypy clean). Core review engine, large-PR pipeline, Tree-sitter intelligence, pluggable AI providers, hybrid security layer, Git adapters, CLI, FastAPI server, and 10-screen React UI are implemented and tested locally (`38/38` tests, `81%` coverage). **Real-LLM accuracy benchmarks, live GitHub/GitLab/Bitbucket tests, external scanner binary runs, and Docker image builds are `NOT RUN` on this host** — see `CREATION-STAGE-GATE.md`.
 
 ## Core Differentiators
 1. **Intelligent large PR review (zero silent skips):** Explicit per-file status ledger (`REVIEWED`, `EXCLUDED` with reason, `FAILED` with reason, `PENDING`), Tree-sitter AST parsing (`Python`, `JS`, `TS`, `TSX` + fallback), import/test-pair/shared-symbol graph, context-aware batching, cross-file analysis, explicit limits, and SQLite WAL resumable checkpoints.
@@ -74,7 +74,7 @@ CLI subcommands: `review`, `status`, `explain-exclusions`, `export`, `db purge`,
 ```
 
 ## Model Provider Configuration
-Configure via `.env` (see `.env.example`):
+Configure via `.env` (see `.env.example`). The CLI and server load `.env` from the current working directory automatically; real environment variables override `.env` values. Unsafe model endpoint schemes and link-local/metadata addresses are rejected at config load.
 - `mock` — deterministic local test provider (no network, no LLM).
 - `ollama` — local inference (default target `qwen2.5-coder:7b`; on CPU-only `16 GB` RAM hosts, keep models to 3B–7B quantized — `RS-015`/`RS-023`).
 - `openai_compat` — opt-in OpenAI-compatible HTTP endpoint (BYOK or local vLLM/LM Studio; egress guard disabled only when explicitly opted in).
@@ -91,6 +91,11 @@ Configure via `.env` (see `.env.example`):
 
 ## Honest Limitations (Read Before Deploying)
 - **Not production-certified:** Local MVP verified via automated tests and deterministic mock fixtures only.
+- **No autofix yet:** Reviews report findings and suggested remediation text; the system does not edit files or apply patches.
+- **Webhooks validate only:** GitHub/GitLab/Bitbucket webhook routes verify signatures, reject malformed/oversized payloads, and deduplicate deliveries. They do **not** enqueue or start reviews yet; trigger runs with `POST /api/v1/runs` or the CLI.
+- **No queue or cancellation:** `POST /api/v1/runs` runs synchronously with provider/run timeouts; there is no background queue or cancel endpoint.
+- **Server auth default:** Without `PR_SENTINEL_SERVER_API_TOKEN`, protected API routes accept only loopback clients. Set a token before binding a non-loopback host. Webhooks always fail closed without their configured secrets.
+- **Review once per run:** Each invocation stores its own `run_id`; equivalent inputs share a non-unique `idempotency_key` index. Re-running the same diff is supported.
 - **No proven real-LLM accuracy or max PR size yet:** Synthetic mock pipeline ran up to `50,000` lines in `4.2752s`, which measures CPU pipeline overhead **only** — real-LLM quality and latency benchmarks are `NOT RUN` (`BASELINE-RESULTS.md`, `PERFORMANCE-REPORT.md`).
 - **Optional tools absent on reference dev host:** `ollama`, `gitleaks`, `osv-scanner`, `opengrep`, and `docker` were not installed during verification.
 - **Security detection is never complete:** Neither deterministic rules nor AI review can guarantee zero missed vulnerabilities. Do not post secrets or real credentials to public issues — see `SECURITY.md`.

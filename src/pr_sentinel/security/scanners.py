@@ -11,14 +11,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from pr_sentinel.core.diff_normalizer import sanitize_repo_path
 from pr_sentinel.core.models import (
     FileDiff,
+    FindingCategory,
     ProvenanceLabel,
     ReviewFinding,
     Severity,
     VerificationState,
 )
 from pr_sentinel.core.redaction import redact_secrets
+from pr_sentinel.errors import SecurityPolicyError
 from pr_sentinel.security.base import ScannerInfo, ScannerRunResult
 
 
@@ -33,10 +36,46 @@ def _run_subprocess(argv: list[str], *, cwd: Path, timeout_s: float) -> subproce
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout_s,
         shell=False,
         check=False,
     )
+
+
+def _parse_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_scanner_path(
+    raw: Any, workspace: Path, *, allowed: set[str] | None = None
+) -> str | None:
+    """Normalize a scanner-reported path; reject absolute/escaping paths and non-targets."""
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return None
+    candidate = raw.strip().replace("\\", "/")
+    try:
+        if candidate.startswith("/") or re.match(r"^[A-Za-z]:/", candidate):
+            root = workspace.resolve()
+            resolved = Path(candidate).resolve()
+            if not resolved.is_relative_to(root):
+                return None
+            rel = resolved.relative_to(root).as_posix()
+        else:
+            rel = sanitize_repo_path(candidate)
+    except (OSError, ValueError, SecurityPolicyError):
+        return None
+    if not rel:
+        return None
+    if allowed is not None and rel not in allowed:
+        return None
+    return rel
 
 
 def _detect_binary(tool_name: str, binary_name: str, license_note: str) -> ScannerInfo:
@@ -45,7 +84,16 @@ def _detect_binary(tool_name: str, binary_name: str, license_note: str) -> Scann
         return ScannerInfo(tool_name=tool_name, installed=False, license_note=license_note)
     version = "unknown"
     try:
-        proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5, shell=False, check=False)
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            shell=False,
+            check=False,
+        )
         out = (proc.stdout or proc.stderr).strip().splitlines()
         if out:
             version = out[0][:80]
@@ -86,17 +134,31 @@ class GitleaksAdapter:
             )
         try:
             raw_items = json.loads(proc.stdout) if proc.stdout.strip() else []
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             return ScannerRunResult(self.tool_name, info.version, "FAILED", duration, error_summary=f"invalid JSON: {exc}")
+        if not isinstance(raw_items, list):
+            return ScannerRunResult(
+                self.tool_name, info.version, "FAILED", duration, error_summary="invalid JSON structure: expected array"
+            )
 
         findings: list[ReviewFinding] = []
+        malformed = 0
         allowed = set(target_files) if target_files else None
-        for item in raw_items if isinstance(raw_items, list) else []:
-            fpath = str(item.get("File", "")).replace("\\", "/")
-            if allowed and fpath not in allowed:
+        for item in raw_items:
+            if not isinstance(item, dict):
+                malformed += 1
                 continue
-            ln = max(1, int(item.get("StartLine", 1)))
-            rule_id = str(item.get("RuleID", "gitleaks-secret"))
+            fpath = _normalize_scanner_path(item.get("File"), workspace, allowed=allowed)
+            if fpath is None:
+                continue
+            start_ln = _parse_int(item.get("StartLine", 1))
+            if start_ln is None:
+                malformed += 1
+                continue
+            ln = max(1, start_ln)
+            end_ln = _parse_int(item.get("EndLine", ln))
+            end_ln = max(ln, end_ln if end_ln is not None else ln)
+            rule_id = str(item.get("RuleID", "gitleaks-secret"))[:120]
             findings.append(
                 ReviewFinding(
                     finding_id=_stable_id(self.tool_name, rule_id, fpath, ln),
@@ -105,7 +167,7 @@ class GitleaksAdapter:
                     description=redact_secrets(str(item.get("Description", "Hardcoded credential pattern matched."))),
                     file_path=fpath,
                     line_start=ln,
-                    line_end=max(ln, int(item.get("EndLine", ln))),
+                    line_end=end_ln,
                     evidence_snippet=redact_secrets(str(item.get("Match", "[REDACTED]")))[:200],
                     why_it_matters="Committed secrets expose accounts, APIs, or signing keys if leaked in Git history.",
                     severity="critical",
@@ -119,7 +181,9 @@ class GitleaksAdapter:
                     cwe_id="CWE-798",
                 )
             )
-        return ScannerRunResult(self.tool_name, info.version, "SCANNED", duration, "gitleaks-default", findings)
+        status: str = "DEGRADED" if malformed else "SCANNED"
+        error = f"skipped {malformed} malformed finding entry(ies)" if malformed else ""
+        return ScannerRunResult(self.tool_name, info.version, "SCANNED" if status == "SCANNED" else "DEGRADED", duration, "gitleaks-default", findings, error)
 
 
 class OsvScannerAdapter:
@@ -155,17 +219,44 @@ class OsvScannerAdapter:
             )
         try:
             doc = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             return ScannerRunResult(self.tool_name, info.version, "FAILED", duration, error_summary=f"invalid JSON: {exc}")
+        if not isinstance(doc, dict):
+            return ScannerRunResult(
+                self.tool_name, info.version, "FAILED", duration, error_summary="invalid JSON structure: expected object"
+            )
+        results_raw = doc.get("results", [])
+        if not isinstance(results_raw, list):
+            return ScannerRunResult(
+                self.tool_name, info.version, "FAILED", duration, error_summary="invalid JSON structure: results must be an array"
+            )
 
         findings: list[ReviewFinding] = []
-        for result in doc.get("results", []) if isinstance(doc, dict) else []:
-            src_path = str(result.get("source", {}).get("path", "")).replace("\\", "/")
-            for pkg in result.get("packages", []):
-                pkg_name = str(pkg.get("package", {}).get("name", "unknown"))
-                pkg_ver = str(pkg.get("package", {}).get("version", ""))
-                for vuln in pkg.get("vulnerabilities", []):
-                    vid = str(vuln.get("id", "OSV-UNKNOWN"))
+        malformed = 0
+        for result in results_raw:
+            if not isinstance(result, dict):
+                malformed += 1
+                continue
+            raw_source = result.get("source")
+            source: dict[str, Any] = raw_source if isinstance(raw_source, dict) else {}
+            src_path = _normalize_scanner_path(source.get("path"), workspace) or "dependencies"
+            raw_packages = result.get("packages")
+            packages: list[Any] = raw_packages if isinstance(raw_packages, list) else []
+            for pkg in packages:
+                if not isinstance(pkg, dict):
+                    malformed += 1
+                    continue
+                raw_pkg_info = pkg.get("package")
+                pkg_info: dict[str, Any] = raw_pkg_info if isinstance(raw_pkg_info, dict) else {}
+                pkg_name = str(pkg_info.get("name", "unknown"))[:120]
+                pkg_ver = str(pkg_info.get("version", ""))[:80]
+                raw_vulns = pkg.get("vulnerabilities")
+                vulns: list[Any] = raw_vulns if isinstance(raw_vulns, list) else []
+                for vuln in vulns:
+                    if not isinstance(vuln, dict):
+                        malformed += 1
+                        continue
+                    vid = str(vuln.get("id", "OSV-UNKNOWN"))[:80]
                     findings.append(
                         ReviewFinding(
                             finding_id=_stable_id(self.tool_name, vid, src_path, 1),
@@ -187,6 +278,16 @@ class OsvScannerAdapter:
                             rule_id=vid,
                         )
                     )
+        if malformed:
+            return ScannerRunResult(
+                self.tool_name,
+                info.version,
+                "DEGRADED",
+                duration,
+                "osv-db",
+                findings,
+                f"skipped {malformed} malformed finding entry(ies)",
+            )
         return ScannerRunResult(self.tool_name, info.version, "SCANNED", duration, "osv-db", findings)
 
 
@@ -219,6 +320,13 @@ class OpengrepAdapter:
                 "SKIPPED",
                 error_summary="no user-supplied license-verified rules_path configured (RS-012)",
             )
+        if not Path(self.rules_path).expanduser().exists():
+            return ScannerRunResult(
+                self.tool_name,
+                info.version,
+                "SKIPPED",
+                error_summary="configured rules_path does not exist",
+            )
         if workspace is None or not workspace.is_dir():
             return ScannerRunResult(self.tool_name, info.version, "SKIPPED", error_summary="no local workspace directory")
         t0 = time.monotonic()
@@ -238,18 +346,44 @@ class OpengrepAdapter:
                 self.tool_name, info.version, "FAILED", duration, error_summary=redact_secrets((proc.stderr or "")[:300])
             )
         try:
-            doc: dict[str, Any] = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        except json.JSONDecodeError as exc:
+            doc: Any = json.loads(proc.stdout) if proc.stdout.strip() else {}
+        except (json.JSONDecodeError, ValueError) as exc:
             return ScannerRunResult(self.tool_name, info.version, "FAILED", duration, error_summary=f"invalid JSON: {exc}")
+        if not isinstance(doc, dict):
+            return ScannerRunResult(
+                self.tool_name, info.version, "FAILED", duration, error_summary="invalid JSON structure: expected object"
+            )
+        results_raw = doc.get("results", [])
+        if not isinstance(results_raw, list):
+            return ScannerRunResult(
+                self.tool_name, info.version, "FAILED", duration, error_summary="invalid JSON structure: results must be an array"
+            )
 
         sev_map: dict[str, Severity] = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
         findings: list[ReviewFinding] = []
-        for item in doc.get("results", []):
-            fpath = str(item.get("path", "")).replace("\\", "/")
-            ln = max(1, int(item.get("start", {}).get("line", 1)))
-            end_ln = max(ln, int(item.get("end", {}).get("line", ln)))
-            rule_id = str(item.get("check_id", "opengrep-rule"))
-            extra = item.get("extra", {}) if isinstance(item.get("extra"), dict) else {}
+        malformed = 0
+        allowed = set(target_files) if target_files else None
+        for item in results_raw:
+            if not isinstance(item, dict):
+                malformed += 1
+                continue
+            fpath = _normalize_scanner_path(item.get("path"), workspace, allowed=allowed)
+            if fpath is None:
+                continue
+            raw_start = item.get("start")
+            start: dict[str, Any] = raw_start if isinstance(raw_start, dict) else {}
+            start_ln = _parse_int(start.get("line", 1))
+            if start_ln is None:
+                malformed += 1
+                continue
+            ln = max(1, start_ln)
+            raw_end = item.get("end")
+            end: dict[str, Any] = raw_end if isinstance(raw_end, dict) else {}
+            end_ln_raw = _parse_int(end.get("line", ln))
+            end_ln = max(ln, end_ln_raw if end_ln_raw is not None else ln)
+            rule_id = str(item.get("check_id", "opengrep-rule"))[:160]
+            raw_extra = item.get("extra")
+            extra: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
             sev = sev_map.get(str(extra.get("severity", "WARNING")).upper(), "medium")
             findings.append(
                 ReviewFinding(
@@ -272,12 +406,22 @@ class OpengrepAdapter:
                     rule_id=rule_id,
                 )
             )
+        if malformed:
+            return ScannerRunResult(
+                self.tool_name,
+                info.version,
+                "DEGRADED",
+                duration,
+                self.rules_path,
+                findings,
+                f"skipped {malformed} malformed finding entry(ies)",
+            )
         return ScannerRunResult(self.tool_name, info.version, "SCANNED", duration, self.rules_path, findings)
 
 
 # Minimal deterministic diff-level rule set (always available offline, zero external binaries).
 # Honestly labeled `builtin-static`; does NOT replace Gitleaks, OSV-Scanner, or Opengrep!
-_BUILTIN_RULES: tuple[tuple[str, str, str, Severity, str, re.Pattern[str], str], ...] = (
+_BUILTIN_RULES: tuple[tuple[str, FindingCategory, str, Severity, str, re.Pattern[str], str], ...] = (
     (
         "BUILTIN-SEC-001",
         "secret",

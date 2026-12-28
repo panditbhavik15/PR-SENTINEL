@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -16,9 +17,18 @@ from pr_sentinel.errors import (
     ProviderError,
     ProviderLimitError,
     ProviderRateLimitError,
+    SecurityPolicyError,
 )
 from pr_sentinel.exporters.markdown import export_markdown
-from pr_sentinel.providers.git.base import AdapterStatus, ChangedFileEntry, PublishResult, ReviewTarget
+from pr_sentinel.providers.git.base import (
+    AdapterStatus,
+    ChangedFileEntry,
+    PublishResult,
+    ReviewTarget,
+    as_dict,
+    as_int,
+    parse_json_object,
+)
 
 BITBUCKET_CLOUD_FILE_CAP = 200
 BITBUCKET_CLOUD_LINE_CAP = 8_000
@@ -55,9 +65,26 @@ class BitbucketAdapter:
         timeout_s: float = 30.0,
     ) -> None:
         self.api_url = validate_outbound_url(api_url.rstrip("/"), allowed_hosts)
+        self._allowed_hosts = allowed_hosts
         self._token = token
         self._transport = transport
         self._timeout_s = timeout_s
+
+    def _validated_next_url(self, next_url: Any, provider: str = "Bitbucket") -> str | None:
+        """Only follow pagination URLs on the same API origin and allowed hosts."""
+        if next_url is None:
+            return None
+        if not isinstance(next_url, str) or not next_url.strip():
+            raise ProviderError(f"{provider} returned an invalid pagination URL")
+        try:
+            validated = validate_outbound_url(next_url, self._allowed_hosts)
+        except SecurityPolicyError as exc:
+            raise ProviderError(f"{provider} pagination URL rejected: {exc}") from exc
+        base = urlparse(self.api_url)
+        nxt = urlparse(validated)
+        if (nxt.scheme, nxt.netloc) != (base.scheme, base.netloc):
+            raise ProviderError(f"{provider} pagination URL changed origin; refusing to send credentials")
+        return validated
 
     def _headers(self) -> dict[str, str]:
         headers = {"User-Agent": "pr-sentinel/0.1.0"}
@@ -81,9 +108,11 @@ class BitbucketAdapter:
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
             resp = client.get(url, headers=self._headers())
         self._check_response(resp)
-        doc: dict[str, Any] = resp.json()
-        src = doc.get("source") or {}
-        dst = doc.get("destination") or {}
+        doc = parse_json_object(resp, "Bitbucket")
+        src = as_dict(doc.get("source"))
+        dst = as_dict(doc.get("destination"))
+        author = as_dict(doc.get("author"))
+        links = as_dict(doc.get("links"))
         return ChangeRequest(
             provider="bitbucket",
             repo=RepositoryRef(provider="bitbucket", repo_id=f"{ws}/{repo}", display_name=f"{ws}/{repo}"),
@@ -91,12 +120,12 @@ class BitbucketAdapter:
             number=target.pr_number,
             title=str(doc.get("title", "")),
             description=str(doc.get("description") or ""),
-            author=str((doc.get("author") or {}).get("display_name", "")),
-            base_ref=str((dst.get("branch") or {}).get("name", target.base_ref)),
-            head_ref=str((src.get("branch") or {}).get("name", target.head_ref)),
-            base_sha=str((dst.get("commit") or {}).get("hash", "")),
-            head_sha=str((src.get("commit") or {}).get("hash", "")),
-            url=str(((doc.get("links") or {}).get("html") or {}).get("href", "")),
+            author=str(author.get("display_name", "")),
+            base_ref=str(as_dict(dst.get("branch")).get("name", target.base_ref)),
+            head_ref=str(as_dict(src.get("branch")).get("name", target.head_ref)),
+            base_sha=str(as_dict(dst.get("commit")).get("hash", "")),
+            head_sha=str(as_dict(src.get("commit")).get("hash", "")),
+            url=str(as_dict(links.get("html")).get("href", "")),
         )
 
     def list_changed_files(self, target: ReviewTarget) -> list[ChangedFileEntry]:
@@ -106,18 +135,31 @@ class BitbucketAdapter:
         url: str | None = f"{self.api_url}/repositories/{ws}/{repo}/pullrequests/{target.pr_number}/diffstat"
         entries: list[ChangedFileEntry] = []
         total_lines = 0
+        pages = 0
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
             while url:
+                pages += 1
+                if pages > 100:
+                    raise ProviderLimitError("Bitbucket diffstat pagination exceeded 100 pages; use git clone fallback")
                 resp = client.get(url, headers=self._headers())
                 self._check_response(resp)
-                doc = resp.json()
-                for item in doc.get("values", []):
-                    new_obj = item.get("new") or {}
-                    old_obj = item.get("old") or {}
-                    new_path = sanitize_repo_path(str(new_obj.get("path", "")))
-                    old_path = sanitize_repo_path(str(old_obj.get("path", "")))
-                    added = int(item.get("lines_added", 0))
-                    deleted = int(item.get("lines_removed", 0))
+                doc = parse_json_object(resp, "Bitbucket")
+                values = doc.get("values", [])
+                if not isinstance(values, list):
+                    raise ProviderError("Bitbucket diffstat response has invalid values")
+                for item in values:
+                    if not isinstance(item, dict):
+                        raise ProviderError("Bitbucket diffstat returned a non-object entry")
+                    new_obj = as_dict(item.get("new"))
+                    old_obj = as_dict(item.get("old"))
+                    raw_new = new_obj.get("path", "")
+                    raw_old = old_obj.get("path", "")
+                    if not isinstance(raw_new, str) or not isinstance(raw_old, str):
+                        raise ProviderError("Bitbucket diffstat entry has invalid path fields")
+                    new_path = sanitize_repo_path(raw_new)
+                    old_path = sanitize_repo_path(raw_old)
+                    added = as_int(item.get("lines_added", 0))
+                    deleted = as_int(item.get("lines_removed", 0))
                     total_lines += added + deleted
                     entries.append(
                         ChangedFileEntry(
@@ -133,7 +175,7 @@ class BitbucketAdapter:
                         f"Bitbucket Cloud cap hit (files={len(entries)}/{BITBUCKET_CLOUD_FILE_CAP}, "
                         f"lines={total_lines}/{BITBUCKET_CLOUD_LINE_CAP}); use git clone fallback"
                     )
-                url = doc.get("next")
+                url = self._validated_next_url(doc.get("next"))
         return entries
 
     def fetch_diff(self, target: ReviewTarget) -> NormalizedDiff:
@@ -166,14 +208,51 @@ class BitbucketAdapter:
         if target.pr_number is None:
             raise ProviderError("BitbucketAdapter publish_review requires pr_number")
         ws, repo = _split_repo(target.repo_ref)
-        url = f"{self.api_url}/repositories/{ws}/{repo}/pullrequests/{target.pr_number}/comments"
+        url: str | None = f"{self.api_url}/repositories/{ws}/{repo}/pullrequests/{target.pr_number}/comments"
         with httpx.Client(timeout=self._timeout_s, transport=self._transport, follow_redirects=False) as client:
-            resp = client.post(url, headers=self._headers(), json={"content": {"raw": body}})
-        self._check_response(resp)
+            match_id: int | None = None
+            pages = 0
+            while url and match_id is None:
+                pages += 1
+                if pages > 20:
+                    break
+                existing = client.get(url, headers=self._headers())
+                self._check_response(existing)
+                doc = parse_json_object(existing, "Bitbucket")
+                values = doc.get("values", [])
+                if not isinstance(values, list):
+                    raise ProviderError("Bitbucket comments response has invalid values")
+                for comment in values:
+                    if not isinstance(comment, dict):
+                        raise ProviderError("Bitbucket comments response contained a non-object entry")
+                    raw_body = as_dict(comment.get("content")).get("raw", "")
+                    if marker in str(raw_body):
+                        cid_val = comment.get("id")
+                        if isinstance(cid_val, bool) or not isinstance(cid_val, (int, str)):
+                            raise ProviderError("Bitbucket comment entry is missing a valid id")
+                        match_id = int(cid_val)
+                        break
+                url = self._validated_next_url(doc.get("next"))
+            if match_id is not None:
+                resp = client.put(
+                    f"{self.api_url}/repositories/{ws}/{repo}/pullrequests/{target.pr_number}/comments/{match_id}",
+                    headers=self._headers(),
+                    json={"content": {"raw": body}},
+                )
+            else:
+                resp = client.post(
+                    f"{self.api_url}/repositories/{ws}/{repo}/pullrequests/{target.pr_number}/comments",
+                    headers=self._headers(),
+                    json={"content": {"raw": body}},
+                )
+            self._check_response(resp)
+            created = parse_json_object(resp, "Bitbucket")
+            if "id" not in created:
+                raise ProviderError("Bitbucket comment response is missing an id")
         return PublishResult(
             published=True,
             dry_run=False,
             provider=self.name,
-            comment_ids=[str(resp.json().get("id", ""))],
+            comment_ids=[str(created["id"])],
             summary_markdown=body,
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import quote
 
 from pr_sentinel import __version__
 from pr_sentinel.core.models import ReviewResult
@@ -57,7 +58,7 @@ def export_sarif(result: ReviewResult, *, security_only: bool = False) -> str:
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": f.file_path},
+                            "artifactLocation": {"uri": quote(f.file_path, safe="/")},
                             "region": {
                                 "startLine": f.line_start,
                                 "endLine": f.line_end,

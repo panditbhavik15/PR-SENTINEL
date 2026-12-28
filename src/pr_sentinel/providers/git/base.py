@@ -4,11 +4,47 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 
 from pr_sentinel.core.models import ChangeRequest, NormalizedDiff, ReviewResult
+from pr_sentinel.errors import ProviderError
 
 AdapterStatus = Literal["IMPLEMENTED", "MOCK-TESTED", "LIVE-INTEGRATION-TESTED", "NOT IMPLEMENTED"]
+
+_T = TypeVar("_T")
+
+
+def parse_json_response(response: Any, provider: str, expected: type[_T]) -> _T:
+    """Parse and type-check an external API JSON response; never trust its shape."""
+    try:
+        data = response.json()
+    except (TypeError, ValueError) as exc:
+        raise ProviderError(f"{provider} returned malformed JSON") from exc
+    if not isinstance(data, expected):
+        expected_name = "object" if expected is dict else "array"
+        raise ProviderError(f"{provider} returned unexpected JSON structure (expected {expected_name})")
+    return data
+
+
+def parse_json_object(response: Any, provider: str) -> dict[str, Any]:
+    return parse_json_response(response, provider, dict)
+
+
+def parse_json_list(response: Any, provider: str) -> list[Any]:
+    return parse_json_response(response, provider, list)
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def as_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 @dataclass(frozen=True)

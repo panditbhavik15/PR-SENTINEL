@@ -3,7 +3,7 @@
 > **Owner:** `software-engineering` (simulated sequentially by HERO)
 > **Stage:** `S — SETUP` | **Task:** `PR-013`, `PR-014` | **Last updated:** `2026-12-27`
 >
-> **Status:** Design contract only — **no endpoints or SDK code are implemented in Stage S.**
+> **Status:** Design contract with a working local MVP implementation in `src/pr_sentinel/server/app.py` and `src/pr_sentinel/cli/main.py`. Webhook routes currently verify signatures and deduplicate deliveries but do not enqueue review jobs yet.
 
 ## 1. Core Python Contracts (P0 — Provider-Independent)
 

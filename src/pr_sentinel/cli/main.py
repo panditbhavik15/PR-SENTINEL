@@ -11,7 +11,7 @@ from typing import Any
 from pr_sentinel.config import SentinelConfig, load_config
 from pr_sentinel.core.engine import ReviewEngine
 from pr_sentinel.core.models import ReviewResult
-from pr_sentinel.errors import SentinelError
+from pr_sentinel.errors import ConfigError, SentinelError
 from pr_sentinel.exporters.json_export import export_json
 from pr_sentinel.exporters.markdown import export_markdown
 from pr_sentinel.exporters.sarif import export_gitlab_code_climate, export_sarif
@@ -130,7 +130,9 @@ def _cmd_review(args: argparse.Namespace, cfg: SentinelConfig) -> int:
         print(rendered)
 
     if args.publish:
-        pub = git_adapter.publish_review(target, result, dry_run=False)
+        pub = git_adapter.publish_review(target, result, dry_run=bool(args.dry_run))
+        if pub.dry_run:
+            print("Dry-run: publish skipped; rerun with --publish without --dry-run to post.", file=sys.stderr)
         if pub.warnings:
             for w in pub.warnings:
                 print(f"WARNING: {w}", file=sys.stderr)
@@ -225,11 +227,20 @@ def _cmd_doctor(args: argparse.Namespace, cfg: SentinelConfig) -> int:
 
     model = _select_model(cfg, args.model_provider, args.model)
     scanners = [GitleaksAdapter().detect(), OsvScannerAdapter().detect(), OpengrepAdapter().detect()]
+    if cfg.offline and model.is_external_egress:
+        model_health: dict[str, Any] = {
+            "available": False,
+            "provider_id": model.provider_id,
+            "model_name": model.model_name,
+            "detail": "blocked by offline policy",
+        }
+    else:
+        model_health = model.healthcheck().__dict__
     report: dict[str, Any] = {
         "python": sys.version.split()[0],
         "tree_sitter_available": _TS_AVAILABLE,
         "db_path": str(cfg.db_path),
-        "model": model.healthcheck().__dict__,
+        "model": model_health,
         "scanners": [s.__dict__ for s in scanners],
         "git_providers": {
             "local": "LIVE-INTEGRATION-TESTED",
@@ -252,7 +263,12 @@ def _cmd_doctor(args: argparse.Namespace, cfg: SentinelConfig) -> int:
 def _cmd_bench(args: argparse.Namespace, cfg: SentinelConfig) -> int:
     from benchmarks.runner import run_benchmark_suite
 
-    tiers = [int(t.strip()) for t in args.tiers.split(",") if t.strip()]
+    try:
+        tiers = [int(t.strip()) for t in args.tiers.split(",") if t.strip()]
+    except ValueError as exc:
+        raise ConfigError(f"invalid --tiers value {args.tiers!r}: expected comma-separated integers") from exc
+    if not tiers or any(t <= 0 or t > 1_000_000 for t in tiers):
+        raise ConfigError("--tiers values must be between 1 and 1000000")
     out_dir = Path(args.out)
     run_benchmark_suite(
         tiers=tiers,
@@ -295,7 +311,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--offline", action="store_true")
     p_rev.add_argument("--resume", default="", help="Resume an existing run_id")
     p_rev.add_argument("--allow-partial", action="store_true")
-    p_rev.add_argument("--dry-run", action="store_true", default=True)
+    p_rev.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview publish output without posting comments (use with --publish)",
+    )
     p_rev.add_argument("--publish", action="store_true", help="Explicitly post summary comment to remote provider")
     p_rev.add_argument("--fail-on", choices=("info", "low", "medium", "high", "critical"), default=None)
 
