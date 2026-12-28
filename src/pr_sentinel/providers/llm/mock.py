@@ -152,8 +152,6 @@ class MockModelProvider:
         findings: list[dict[str, Any]] = []
         if json_schema.get("title") == "PR Sentinel Fix Proposal Batch" or "FIX GENERATION" in system_prompt:
             parsed = {"fixes": self._mock_fix(user_payload)}
-        elif self.canned_findings is not None:
-            findings = list(self.canned_findings)
         else:
             role_match = re.search(r"AGENT ROLE:\s*([a-z_]+)", system_prompt)
             role = role_match.group(1) if role_match else None
