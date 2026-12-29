@@ -78,7 +78,7 @@ jobs:
           name: release-artifacts-${{ steps.meta.outputs.tag }}
           path: |
             dist/
-            web/dist/
+            src/pr_sentinel/server/static/
           retention-days: 30
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
@@ -100,8 +100,8 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*
-          env:
-            GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   deploy-staging:
     name: Deploy staging (webhook configured by repository settings)
