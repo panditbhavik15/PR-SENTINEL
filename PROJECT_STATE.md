@@ -29,6 +29,19 @@ Build an extensible, self-hostable, local-first open-source AI code review platf
   - `bitbucket`: **`IMPLEMENTED` & `MOCK-TESTED`**
 - **Frontend (`web/`):** Vite + React + TypeScript + Tailwind SPA covering all 10 screens, built cleanly in `1.55s` into `src/pr_sentinel/server/static/` and verified served by FastAPI (`GET /` → `200`, `text/html; charset=utf-8`, `<div id="root">`).
 
+## Windows Local Readiness Audit (`2026-12-29`)
+- **Fixed:**
+  - `scripts/dev.ps1`: removed hardcoded `E:\PR-SENTINEL` paths; resolved relative to repo root with system fallback.
+  - `web/vite.config.ts` & `.env.example`: aligned default dev proxy and server port to `8000` (previously `8088`).
+  - `src/pr_sentinel/server/app.py`: added explicit `UI_NOT_BUILT` JSON response on `GET /` when static assets have not been built yet.
+  - Added portable Windows scripts: `setup.ps1`, `start.ps1`, and `stop.ps1`.
+- **Verified live on Windows 11 (Python `3.14.3`, Node `npm run build`):**
+  - `web` build (`npm install --no-audit --no-fund && npm run build`): **passed (`1.57s`, 0 errors)**.
+  - `ruff check src tests benchmarks`: **`All checks passed!`**.
+  - Live server at `http://127.0.0.1:8000` (`PR_SENTINEL_MODEL_PROVIDER=mock`): `GET /` → `200` (`<div id="root">`), `GET /api/v1/health` → `200 {"status": "ok"}`, `GET /api/v1/ready` → `200 {"status": "ready", "scanners": 3}`, `POST /api/v1/runs` → `201 COMPLETED (findings=1)`, `GET /runs/<id>` SPA fallback → `200`.
+  - `pytest` (base host env without optional `tree-sitter` extra): **`50 passed, 7 failed`** — 5 failures are due to optional `tree-sitter` not being installed in the base Python env (fixed by `.\setup.ps1` installing `.[ast,server,dev]`), and 2 are redirected-handle `WinError 6` errors in `subprocess.run(["git", ...])` inside this non-console runner.
+- **Unverified external integrations:** live Gemini/Anthropic/Ollama API calls, live GitHub/GitLab/Bitbucket tokens, and external binaries (`gitleaks`, `osv-scanner`, `opengrep`, `docker`) were not installed/run on this host.
+
 ## Latest Verified Checks (`2026-12-27`)
 - `ruff check src tests benchmarks` → **`All checks passed!`** (`0` errors)
 - `mypy 2.4.1 --platform linux` (via isolated venv; `mypy 2.5.0` DLL blocked by Windows AppControl) → **`Success: no issues found in 48 source files`**
