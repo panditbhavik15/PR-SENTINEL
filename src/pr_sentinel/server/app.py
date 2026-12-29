@@ -620,5 +620,14 @@ def create_app(
             if index.is_file():
                 return FileResponse(str(index))
             return _error(404, "UI_NOT_BUILT", "Web UI not built yet; run `npm run build` in web/")
+    else:
+
+        @app.get("/")
+        def root_ui_missing() -> Response:
+            return _error(
+                404,
+                "UI_NOT_BUILT",
+                "Web UI not built yet; run `npm run build` in web/ or .\\setup.ps1",
+            )
 
     return app

@@ -32,6 +32,16 @@
 Requires Python `3.11+` (tested locally on Python `3.14.3` Windows 11):
 
 ```powershell
+# Automated Windows setup (creates .venv, installs backend + [ast,server,dev], builds web UI, copies .env)
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+# Start local dashboard + API at http://127.0.0.1:8000
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+# Stop local server
+powershell -ExecutionPolicy Bypass -File .\stop.ps1
+```
+
+Manual setup:
+```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[ast,server,dev]"
 Copy-Item .env.example .env
